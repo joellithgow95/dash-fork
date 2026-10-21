@@ -77,6 +77,10 @@ In the repo or app webhook settings, set the URL to `https://<host>/api/webhook`
 | `AGENT_BASE_URL`, `AGENT_API_KEY` | Empty. An OpenAI-compatible `/v1` URL (LiteLLM, OpenRouter) and its key. |
 | `AGENT_THINKING` | Empty (the model's default). `minimal`, `low`, `medium`, `high` or `xhigh`. |
 | `AGENT_REQUEST_LIMIT`, `AGENT_TOOL_CALL_LIMIT` | `60`, `100`. Each turn gets its own budget, and a turn that would go past either ends with an error. |
+| `AGENT_TOOL_POLICY` | Empty (every tool `auto`). A JSON object from a tool name, or `<server>_*`, to `never`, `ask` or `auto`. |
+| `AGENT_MCP_SERVERS` | Empty. A JSON list of `{"name", "url", "exclude"}`: streamable-HTTP MCP servers whose tools the agent gets, named `<name>_<tool>`. |
+| `AGENT_WEB_SEARCH` | `on`: the model's own web search, or DuckDuckGo. `off` removes it. |
+| `SANDBOX_HOST`, `SANDBOX_PORT`, `SANDBOX_USER`, `SANDBOX_KEY_PATH` | Empty (no `run_command` tool), `2222`, `agent`, `/run/secrets/sandbox/id_ed25519`. Where `run_command` runs, over ssh. |
 | `NANGO_URL`, `NANGO_SECRET_KEY` | `http://localhost:3003`, empty (disabled) |
 | `NANGO_PUBLIC_URL`, `NANGO_CONNECT_URL` | Browser-facing Nango API and Connect UI addresses |
 | `EMBED_MODEL`, `EXTRACT_MODEL`, `MEMORY_TOP_K` | Titan v2, Haiku 4.5, `8` |
