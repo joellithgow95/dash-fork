@@ -1,4 +1,4 @@
-{{- if .Values.hermes.deploy }}
+{{- if .Values.sandbox.deploy }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -11,9 +11,9 @@ spec:
     - name: ssh
       port: 2222
       targetPort: ssh
-    {{- if .Values.hermes.sandbox.serena.enabled }}
+    {{- if .Values.sandbox.serena.enabled }}
     - name: serena
-      port: {{ .Values.hermes.sandbox.serena.port }}
+      port: {{ .Values.sandbox.serena.port }}
       targetPort: serena
     {{- end }}
 {{- end }}

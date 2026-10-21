@@ -1,5 +1,9 @@
 import os
 from dataclasses import dataclass
+from typing import Literal
+
+Thinking = Literal["minimal", "low", "medium", "high", "xhigh"]
+THINKING: tuple[Thinking, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
 
 def _env(name: str, default: str | None = None) -> str:
@@ -9,14 +13,28 @@ def _env(name: str, default: str | None = None) -> str:
     return value
 
 
+def _thinking(value: str) -> Thinking | None:
+    """Return the thinking level named by the given value, or None when it is empty."""
+    if not value:
+        return None
+    levels: dict[str, Thinking] = {t: t for t in THINKING}
+    level = levels.get(value)
+    if level is None:
+        raise RuntimeError(f"AGENT_THINKING must be one of {', '.join(THINKING)}.")
+    return level
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
     public_url: str
     redis_url: str
-    hermes_base_url: str
-    hermes_api_key: str
-    hermes_model: str
+    agent_model: str
+    agent_base_url: str
+    agent_api_key: str
+    agent_thinking: Thinking | None
+    agent_request_limit: int
+    agent_tool_call_limit: int
     nango_url: str
     nango_public_url: str
     nango_connect_url: str
@@ -32,9 +50,12 @@ class Settings:
             database_url=_env("DATABASE_URL"),
             public_url=_env("PUBLIC_URL", "").rstrip("/"),
             redis_url=_env("REDIS_URL", "redis://localhost:6379/0"),
-            hermes_base_url=_env("HERMES_BASE_URL", "http://localhost:8642/v1").rstrip("/"),
-            hermes_api_key=_env("HERMES_API_KEY", ""),
-            hermes_model=_env("HERMES_MODEL", "hermes-opus"),
+            agent_model=_env("AGENT_MODEL", "bedrock:global.anthropic.claude-opus-5-5"),
+            agent_base_url=_env("AGENT_BASE_URL", "").rstrip("/"),
+            agent_api_key=_env("AGENT_API_KEY", ""),
+            agent_thinking=_thinking(_env("AGENT_THINKING", "")),
+            agent_request_limit=int(_env("AGENT_REQUEST_LIMIT", "30")),
+            agent_tool_call_limit=int(_env("AGENT_TOOL_CALL_LIMIT", "50")),
             nango_url=_env("NANGO_URL", "http://localhost:3003").rstrip("/"),
             # Browser-facing addresses. Empty means "same as NANGO_URL".
             nango_public_url=_env("NANGO_PUBLIC_URL", "").rstrip("/"),
