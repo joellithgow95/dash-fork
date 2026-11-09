@@ -456,3 +456,25 @@ async def test_a_timeout_after_the_job_finished_adds_no_second_ending(
 
     assert await events(queue, job.job_id) == [{"kind": "done", "stored": True}]
     assert await queue.redis.xlen(JOBS) == 0
+
+
+async def test_run_prunes_stale_consumers_with_each_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, _, queue, _, _ = await setup(ScriptedModel(["x"]), [])
+    stop = asyncio.Event()
+    pruned = 0
+
+    async def prune() -> int:
+        nonlocal pruned
+        pruned += 1
+        return 0
+
+    async def claim(consumer: str, block_ms: int = 5000) -> Job | None:
+        stop.set()
+        return None
+
+    monkeypatch.setattr(queue, "prune_consumers", prune)
+    monkeypatch.setattr(queue, "claim", claim)
+
+    await worker.run(stop)
+
+    assert pruned == 1

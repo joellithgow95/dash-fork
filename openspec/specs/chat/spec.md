@@ -135,7 +135,7 @@ A job still running after `JOB_TIMEOUT_SECONDS` (default 1800) SHALL be cancelle
 
 ### Requirement: Queue status
 
-The system SHALL report the number of waiting jobs, jobs in flight, and workers at `/api/queue`.
+The system SHALL report the number of waiting jobs, jobs in flight, and workers at `/api/queue`. A worker counts only if it polled the queue in the last minute.
 
 #### Scenario: One job running
 

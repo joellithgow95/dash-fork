@@ -365,9 +365,25 @@ class Worker:
         await self.queue.emit(job.job_id, "done", **finished)
         return text, turn
 
-    async def sweep(self) -> None:
+    async def sweep(self, now: datetime | None = None) -> None:
+        """Expire stale approvals and prune dead queue consumers."""
+        now = now or datetime.now(UTC)
+        await self.expire_approvals(now)
+        await self.prune_consumers()
+
+    async def prune_consumers(self) -> None:
+        """Delete queue consumers left behind by dead workers."""
+        try:
+            removed = await self.queue.prune_consumers()
+        except RedisError:
+            log.exception("pruning consumers failed")
+            return
+        if removed:
+            log.info("removed %d stale consumers", removed)
+
+    async def expire_approvals(self, now: datetime) -> None:
         """Expire approvals nobody answered in time."""
-        before = datetime.now(UTC) - timedelta(hours=APPROVAL_HOURS)
+        before = now - timedelta(hours=APPROVAL_HOURS)
         try:
             expired = await self.inbox.expire(before)
         except Exception:
