@@ -14,7 +14,12 @@ data:
   AGENT_REQUEST_LIMIT: {{ .Values.agent.requestLimit | quote }}
   AGENT_TOOL_CALL_LIMIT: {{ .Values.agent.toolCallLimit | quote }}
   AGENT_TOOL_POLICY: {{ .Values.agent.toolPolicy | toJson | quote }}
-  AGENT_MCP_SERVERS: {{ .Values.agent.mcpServers | toJson | quote }}
+  {{- $servers := .Values.agent.mcpServers }}
+  {{- if and .Values.sandbox.deploy .Values.sandbox.serena.enabled }}
+  {{- $serena := dict "name" "serena" "url" (printf "http://dash-sandbox:%v/mcp" .Values.sandbox.serena.port) "exclude" (list "execute_shell_command") }}
+  {{- $servers = append $servers $serena }}
+  {{- end }}
+  AGENT_MCP_SERVERS: {{ $servers | toJson | quote }}
   AGENT_WEB_SEARCH: {{ ternary "on" "off" .Values.agent.webSearch | quote }}
   {{- if .Values.sandbox.deploy }}
   SANDBOX_HOST: dash-sandbox
