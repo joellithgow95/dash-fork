@@ -30,7 +30,7 @@ The October ACP spike built approvals the other way: the agent blocked for at mo
 - Alternative: resume after each answer, with partial results. That turns one turn into several model calls that each see a half-answered state.
 
 **Key rules on the tool name.** "Allow always" stores the tool name. The approval check runs before every `ask` call, reads the rules at the start of each turn, and skips asking when a rule names the tool. Rules are global, so one answer holds in every conversation.
-- Alternative: match the tool and its exact arguments. The first version did, and it asked again for every command that differed, so approvals piled up. It was the cause of repeated prompts across chats.
+- Alternative: match the tool and its exact arguments. The first version did, and it asked again for every command that differed, so approvals piled up. It was the cause of repeated prompts across chats. Rules that version saved keep their arguments and cover only that call, so they do not turn into the blanket allow.
 - Alternative: scope rules to a conversation. Safer, but the same tool is approved again in each new chat.
 - The spike showed that a rule by tool kind becomes a blanket allow. For `run_command` that is a standing approval of every shell command. The rules list and `DELETE /api/inbox/rules/{id}` are the way back, and a person can keep `run_command` on `ask` and answer with plain `allow`.
 

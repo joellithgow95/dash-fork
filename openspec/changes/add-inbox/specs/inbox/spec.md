@@ -78,12 +78,17 @@ Resolving an approval that is already resolved SHALL return 200 with its existin
 
 ### Requirement: Allow always saves a rule for that tool
 
-Resolving an approval with `allow_always` SHALL save a rule for that tool, whatever its arguments. A later call to the same tool, in any conversation, SHALL run without asking. A call to another tool SHALL still ask. The worker SHALL read the saved rules at the start of each turn. The system SHALL list saved rules at `GET /api/inbox/rules` and delete one with `DELETE /api/inbox/rules/{id}`.
+Resolving an approval with `allow_always` SHALL save a rule for that tool, whatever its arguments. A later call to the same tool, in any conversation, SHALL run without asking. A call to another tool SHALL still ask. A rule saved with arguments, as the first version did, SHALL cover only a call with exactly those arguments. The worker SHALL read the saved rules at the start of each turn. The system SHALL list saved rules at `GET /api/inbox/rules` and delete one with `DELETE /api/inbox/rules/{id}`.
 
 #### Scenario: A different command, same tool
 
 - **WHEN** `run_command` was allowed always and the model later calls it with `git push`
 - **THEN** the command runs without an approval
+
+#### Scenario: A rule that holds arguments
+
+- **WHEN** a rule for `run_command` holds the arguments `{"command": "git status"}` and the model calls it with `git push`
+- **THEN** the call needs approval, and `git status` still runs without one
 
 #### Scenario: Another tool
 

@@ -17,7 +17,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from dash.agent.deps import TurnDeps
 from dash.agent.policy import ToolPolicy
 from dash.agent.tools import inbox_tools
-from dash.db import Store
+from dash.db import Store, ToolRule
 from dash.inbox.api import create_router
 from dash.inbox.db import InboxStore
 from dash.nango import Nango
@@ -216,6 +216,26 @@ async def test_a_rule_applies_in_another_conversation() -> None:
 
     assert r.ran == ["git push"]
     assert r.inbox.rows == []
+
+
+async def test_a_rule_that_holds_arguments_covers_only_that_call() -> None:
+    r = await rig([call("git status")], ["ok."], [call("git push")], ["Pushed."])
+    r.inbox.tool_rules.append(
+        ToolRule(
+            id=100,
+            tool="run_command",
+            args={"command": "git status"},
+            created_at=datetime.now(UTC),
+        )
+    )
+
+    await r.chat("t1")
+    assert r.ran == ["git status"]
+    assert r.inbox.rows == []
+
+    await r.chat("t2", "now push")
+    assert r.ran == ["git status"]
+    assert [i.data["args"] for i in r.inbox.rows] == [{"command": "git push"}]
 
 
 async def test_two_approvals_resume_only_after_both() -> None:

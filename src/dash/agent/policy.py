@@ -36,7 +36,7 @@ class ToolPolicy(BaseModel):
     def offered(self, toolset: AbstractToolset[TurnDeps]) -> AbstractToolset[TurnDeps]:
         """Return the given toolset without `never` tools, and with `ask` tools needing approval.
 
-        A tool a saved rule approved runs without asking.
+        A call a saved rule covers runs without asking.
         """
 
         def shown(ctx: RunContext[TurnDeps], tool: ToolDefinition) -> bool:
@@ -45,6 +45,6 @@ class ToolPolicy(BaseModel):
         def asks(ctx: RunContext[TurnDeps], tool: ToolDefinition, args: dict[str, Any]) -> bool:
             if self.verdict(tool.name) != ASK:
                 return False
-            return tool.name not in ctx.deps.approved
+            return not any(rule.covers(tool.name, args) for rule in ctx.deps.approved)
 
         return toolset.filtered(shown).approval_required(asks)
