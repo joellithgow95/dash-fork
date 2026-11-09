@@ -122,6 +122,22 @@ async def test_reasoning_and_tool_progress_are_streamed_in_order() -> None:
     assert saved.events == got
 
 
+async def test_text_after_a_tool_call_starts_a_new_paragraph() -> None:
+    model = ScriptedModel(
+        [
+            "Let me look.",
+            {1: DeltaToolCall(name="terminal", json_args='{"command": "ls"}', tool_call_id="c1")},
+        ],
+        ["Two files."],
+    )
+    worker, store, _, conv_id, job = await setup(model, [], tools=terminal_tools())
+
+    await worker.handle(job)
+
+    saved = (await store.messages(conv_id))[-1]
+    assert saved.content == "Let me look.\n\nTwo files."
+
+
 async def test_saved_events_merge_text_runs() -> None:
     model = ScriptedModel(
         ["a" * 40, "b" * 40, {1: DeltaToolCall(name="terminal", json_args='{"command": "x"}')}],
@@ -134,7 +150,7 @@ async def test_saved_events_merge_text_runs() -> None:
     saved = (await store.messages(conv_id))[-1]
     assert [e["kind"] for e in saved.events] == ["delta", "tool", "tool", "delta"]
     assert saved.events[0] == {"kind": "delta", "text": "a" * 40 + "b" * 40}
-    assert saved.events[-1] == {"kind": "delta", "text": "c"}
+    assert saved.events[-1] == {"kind": "delta", "text": "\n\nc"}
 
 
 async def test_text_is_sent_exactly_once() -> None:

@@ -53,6 +53,7 @@ TOOL_STATUS = {
     "interrupted": "interrupted",
     "retried": "failed",
 }
+PARAGRAPH_BREAK = "\n\n"
 Output = str | DeferredToolRequests
 
 
@@ -116,7 +117,9 @@ def build_agent(
 class StreamedParts:
     """The text already emitted for each part of the model response being streamed."""
 
+    gap: bool = False
     seen: dict[int, str] = field(default_factory=dict[int, str])
+    wrote: bool = False
 
     def start(self, index: int, content: str) -> str:
         """Record a started part and return the text not yet emitted for it."""
@@ -128,6 +131,19 @@ class StreamedParts:
         """Record a delta for a part and return it."""
         self.seen[index] = self.seen.get(index, "") + delta
         return delta
+
+    def paragraph(self, text: str) -> str:
+        """Return the given reply text, set off by a blank line if it follows a tool call."""
+        if not text:
+            return text
+        lead = PARAGRAPH_BREAK if self.gap and self.wrote else ""
+        self.gap, self.wrote = False, True
+        return lead + text
+
+    def after_tool(self) -> None:
+        """Note that a tool ran, so the next reply text starts a new paragraph."""
+        self.seen.clear()
+        self.gap = True
 
 
 class Engine:
@@ -219,17 +235,17 @@ def _deltas(event: AgentStreamEvent, parts: StreamedParts) -> list[Delta]:
     """Return the deltas carried by one stream event."""
     match event:
         case PartStartEvent(index=index, part=TextPart(content=content)):
-            text = parts.start(index, content)
+            text = parts.paragraph(parts.start(index, content))
             return [Delta("text", text)] if text else []
         case PartStartEvent(index=index, part=ThinkingPart(content=content)):
             text = parts.start(index, content)
             return [Delta("reasoning", text)] if text else []
         case PartDeltaEvent(index=index, delta=TextPartDelta(content_delta=text)) if text:
-            return [Delta("text", parts.add(index, text))]
+            return [Delta("text", parts.paragraph(parts.add(index, text)))]
         case PartDeltaEvent(index=index, delta=ThinkingPartDelta(content_delta=text)) if text:
             return [Delta("reasoning", parts.add(index, text))]
         case FunctionToolCallEvent(part=call):
-            parts.seen.clear()
+            parts.after_tool()
             label = tool_label(call.args) or call.tool_name
             data = {
                 "tool": call.tool_name,
@@ -239,7 +255,7 @@ def _deltas(event: AgentStreamEvent, parts: StreamedParts) -> list[Delta]:
             }
             return [Delta("tool", data=data)]
         case FunctionToolResultEvent(part=done):
-            parts.seen.clear()
+            parts.after_tool()
             status = TOOL_STATUS[done.outcome]
             data = {"tool": done.tool_name, "toolCallId": done.tool_call_id, "status": status}
             return [Delta("tool", data=data)]

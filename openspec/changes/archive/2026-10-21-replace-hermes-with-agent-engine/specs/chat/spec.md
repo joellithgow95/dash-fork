@@ -33,6 +33,11 @@ The worker SHALL answer a job by running its agent on the model named by `AGENT_
 - **WHEN** `AGENT_BASE_URL` is set
 - **THEN** model requests go to that URL, naming the model `AGENT_MODEL`
 
+#### Scenario: Text after a tool call
+
+- **WHEN** the agent writes some text, calls a tool, and then writes more text
+- **THEN** the stored reply separates the two passages with a blank line, so rendered Markdown shows them as separate paragraphs
+
 ### Requirement: The turn history is kept per conversation
 
 The worker SHALL store each conversation's turn history, with every model message, tool call and tool result, when a turn ends. A turn that fails SHALL leave the stored history as it was before the turn. Deleting a conversation SHALL delete its history. A conversation with no stored history SHALL start from its stored user and assistant messages.
