@@ -22,8 +22,8 @@ from dash.agent import history
 from dash.agent.deps import TurnDeps
 from dash.db import Store
 from dash.inbox.db import InboxStore
-from dash.queue import Job, Queue
-from dash.worker import Worker
+from dash.queue import JOBS, Job, Queue
+from dash.worker import TIMEOUT_MESSAGE, Worker
 from tests.fakes import Chunk, FakeEmbedder, FakeExtractor, FakeInboxStore, FakeStore, ScriptedModel
 
 
@@ -345,3 +345,114 @@ async def test_a_failing_tool_is_reported_and_the_turn_continues() -> None:
     got = await events(queue)
     assert {"kind": "tool", "tool": "broken", "toolCallId": "b1", "status": "failed"} in got
     assert got[-1]["kind"] == "done"
+
+
+async def claimed(queue: Queue, job_id: str = "job") -> Job:
+    await queue.ensure_group()
+    await queue.enqueue_update({"source": "web:x", "title": job_id})
+    job = await queue.claim("worker", block_ms=10)
+    assert job is not None
+    return Job(job.entry_id, job_id, kind=job.kind, data=job.data)
+
+
+async def test_a_long_job_is_not_claimed_while_its_lease_renews(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, _, queue, _, _ = await setup(ScriptedModel(["x"]), [])
+    job = await claimed(queue)
+    monkeypatch.setattr("dash.queue.CLAIM_IDLE_MS", 300)
+    monkeypatch.setattr("dash.worker.LEASE_RENEW_SECONDS", 0.05)
+    worker.name = "worker"
+
+    async def slow_handle(job: Job) -> None:
+        await asyncio.sleep(0.8)
+
+    monkeypatch.setattr(worker, "handle", slow_handle)
+    running = asyncio.create_task(worker.process(job))
+    stolen: list[Job | None] = []
+    for _ in range(8):
+        await asyncio.sleep(0.1)
+        stolen.append(await queue.claim("other", block_ms=1))
+    await running
+
+    assert stolen == [None] * 8
+    assert await queue.redis.xlen(JOBS) == 0
+
+
+async def test_a_crashed_workers_job_is_reclaimed_after_the_idle_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, queue, _, _ = await setup(ScriptedModel(["x"]), [])
+    job = await claimed(queue)
+    monkeypatch.setattr("dash.queue.CLAIM_IDLE_MS", 100)
+
+    assert await queue.claim("other", block_ms=1) is None
+    await asyncio.sleep(0.2)
+    reclaimed = await queue.claim("other", block_ms=1)
+
+    assert reclaimed is not None
+    assert reclaimed.entry_id == job.entry_id
+
+
+async def test_a_failed_renewal_does_not_kill_the_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker, _, queue, _, _ = await setup(ScriptedModel(["x"]), [])
+    job = await claimed(queue)
+    monkeypatch.setattr("dash.worker.LEASE_RENEW_SECONDS", 0.01)
+    attempts = 0
+    handled = False
+
+    async def broken_renew(consumer: str, job: Job) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise RedisTimeoutError("read timed out")
+
+    async def slow_handle(job: Job) -> None:
+        nonlocal handled
+        await asyncio.sleep(0.1)
+        handled = True
+
+    monkeypatch.setattr(queue, "renew", broken_renew)
+    monkeypatch.setattr(worker, "handle", slow_handle)
+
+    await worker.process(job)
+
+    assert attempts > 1
+    assert handled
+    assert await queue.redis.xlen(JOBS) == 0
+
+
+async def test_a_hung_turn_times_out_with_an_error_and_is_acked() -> None:
+    model = SlowModel()
+    worker, store, queue, conv_id, _ = await setup(model, [])
+    worker.turn_timeout_seconds = 0.2
+    await queue.ensure_group()
+    await queue.enqueue(str(conv_id))
+    job = await queue.claim(worker.name, block_ms=10)
+    assert job is not None
+
+    await worker.process(job)
+
+    assert await events(queue, job.job_id) == [{"kind": "error", "message": TIMEOUT_MESSAGE}]
+    assert [m.role for m in await store.messages(conv_id)] == ["user"]
+    assert conv_id not in store.histories
+    assert await queue.redis.xlen(JOBS) == 0
+    assert (await queue.status())["in_flight"] == 0
+
+
+async def test_a_timeout_after_the_job_finished_adds_no_second_ending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, _, queue, _, _ = await setup(ScriptedModel(["x"]), [])
+    worker.turn_timeout_seconds = 0.05
+    job = await claimed(queue)
+
+    async def finish_then_hang(job: Job) -> None:
+        await queue.emit(job.job_id, "done", stored=True)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(worker, "handle", finish_then_hang)
+
+    await worker.process(job)
+
+    assert await events(queue, job.job_id) == [{"kind": "done", "stored": True}]
+    assert await queue.redis.xlen(JOBS) == 0

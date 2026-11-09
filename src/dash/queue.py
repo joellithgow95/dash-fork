@@ -23,12 +23,13 @@ from redis.exceptions import ResponseError
 JOBS = "dash:jobs"
 GROUP = "workers"
 EVENTS_TTL_SECONDS = 3600
-# A job a dead worker held this long goes to another worker.
-CLAIM_IDLE_MS = 5 * 60 * 1000
+# A running job's lease is renewed every 30 s, so one idle this long belongs to a dead worker.
+CLAIM_IDLE_MS = 2 * 60 * 1000
 # Must stay above the longest XREAD block below.
 SOCKET_TIMEOUT_SECONDS = 30
 # How long `dash scrape` remembers an item it already enqueued.
 SEEN_TTL_SECONDS = 30 * 24 * 3600
+ENDING_EVENTS = ("done", "error")
 CHAT = "chat"
 UPDATE = "update"
 REVIEW = "review"
@@ -175,6 +176,10 @@ class Queue:
         await self.redis.xack(JOBS, GROUP, job.entry_id)
         await self.redis.xdel(JOBS, job.entry_id)
 
+    async def renew(self, consumer: str, job: Job) -> None:
+        """Reset the idle time of a job this consumer is running."""
+        await self.redis.xclaim(JOBS, GROUP, consumer, 0, [job.entry_id], justid=True)
+
     async def request_stop(self, job_id: str) -> None:
         """Ask the worker running the given job to stop it."""
         await self.redis.set(stop_key(job_id), "1", ex=EVENTS_TTL_SECONDS)
@@ -187,6 +192,14 @@ class Queue:
         key = events_key(job_id)
         await self.redis.xadd(key, {"kind": kind, "data": json.dumps(data)})
         await self.redis.expire(key, EVENTS_TTL_SECONDS)
+
+    async def has_ended(self, job_id: str) -> bool:
+        """Return True if the job's event stream already holds its `done` or `error`."""
+        last = cast(
+            "list[tuple[str, dict[str, str]]]",
+            await self.redis.xrevrange(events_key(job_id), count=1),
+        )
+        return bool(last) and last[0][1]["kind"] in ENDING_EVENTS
 
     async def events(self, job_id: str, block_ms: int = 15000) -> AsyncIterator[dict[str, Any]]:
         """Replay then follow a job's events until `done` or `error`."""
@@ -204,7 +217,7 @@ class Queue:
                 last = entry_id
                 event = {"kind": fields["kind"], **json.loads(fields["data"])}
                 yield event
-                if event["kind"] in ("done", "error"):
+                if event["kind"] in ENDING_EVENTS:
                     return
 
     async def status(self) -> dict[str, int]:

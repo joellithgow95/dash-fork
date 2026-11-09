@@ -107,17 +107,31 @@ The system SHALL serve a job's events as server-sent events at `/api/jobs/{job_i
 
 ### Requirement: Jobs survive worker failure
 
-The queue SHALL give each job to one worker at a time and remove it only after the worker finishes it, with a reply or an error. A job held unfinished for five minutes SHALL be given to another worker. A worker that cannot reach the queue SHALL keep running and retry every two seconds.
+The queue SHALL give each job to one worker at a time and remove it only after the worker finishes it, with a reply or an error. A worker running a job SHALL renew its claim every 30 seconds, and a job whose claim was not renewed for two minutes SHALL be given to another worker. A worker that cannot reach the queue SHALL keep running and retry every two seconds.
 
 #### Scenario: Worker dies mid-job
 
 - **WHEN** a worker takes a job and stops without finishing it
-- **THEN** after five minutes another worker takes the job
+- **THEN** after two minutes another worker takes the job
+
+#### Scenario: Job runs for a long time
+
+- **WHEN** a worker keeps running a job for longer than two minutes
+- **THEN** no other worker takes it
 
 #### Scenario: Queue outage
 
 - **WHEN** the queue is unreachable and then recovers
 - **THEN** the worker resumes taking jobs without being restarted
+
+### Requirement: A job that runs too long is stopped
+
+A job still running after `JOB_TIMEOUT_SECONDS` (default 1800) SHALL be cancelled, end with an `error` event saying it timed out, and be removed from the queue rather than retried.
+
+#### Scenario: Job hangs
+
+- **WHEN** a job runs past `JOB_TIMEOUT_SECONDS`
+- **THEN** the worker cancels it, appends an `error` event and removes the job from the queue
 
 ### Requirement: Queue status
 
