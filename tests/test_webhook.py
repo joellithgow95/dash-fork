@@ -10,10 +10,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from dash.db import Store
+from dash.inbox.db import InboxStore
 from dash.queue import REVIEW, Job, Queue
 from dash.webhook import create_router
 from dash.worker import Worker
-from tests.fakes import FakeEmbedder, FakeExtractor, FakeStore, ScriptedModel
+from tests.fakes import FakeEmbedder, FakeExtractor, FakeInboxStore, FakeStore, ScriptedModel
 
 SECRET = "hush"  # noqa: S105
 
@@ -163,6 +164,7 @@ def worker_for(
     return Worker(
         store=cast("Store", store),
         queue=queue,
+        inbox=cast("InboxStore", FakeInboxStore()),
         agent=model.engine(),
         embedder=FakeEmbedder(),
         extractor=FakeExtractor(["should not be stored"]),
