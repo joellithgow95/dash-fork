@@ -13,7 +13,7 @@ from dash.db import Store
 from dash.queue import REVIEW, Job, Queue
 from dash.webhook import create_router
 from dash.worker import Worker
-from tests.fakes import FakeChat, FakeEmbedder, FakeExtractor, FakeStore
+from tests.fakes import FakeEmbedder, FakeExtractor, FakeStore, ScriptedModel
 
 SECRET = "hush"  # noqa: S105
 
@@ -157,11 +157,13 @@ async def review_job(store: FakeStore) -> Job:
     )
 
 
-def worker_for(store: FakeStore, queue: Queue, chat: FakeChat, reviewer: FakeReviewer) -> Worker:
+def worker_for(
+    store: FakeStore, queue: Queue, model: ScriptedModel, reviewer: FakeReviewer
+) -> Worker:
     return Worker(
         store=cast("Store", store),
         queue=queue,
-        chat=chat,
+        agent=model.engine(),
         embedder=FakeEmbedder(),
         extractor=FakeExtractor(["should not be stored"]),
         top_k=8,
@@ -173,7 +175,7 @@ async def test_review_job_posts_reply(store: FakeStore, queue: Queue) -> None:
     reviewer = FakeReviewer()
     job = await review_job(store)
 
-    await worker_for(store, queue, FakeChat(["Looks ", "good."]), reviewer).handle(job)
+    await worker_for(store, queue, ScriptedModel(["Looks ", "good."]), reviewer).handle(job)
 
     got = [e async for e in queue.events("job")]
     assert got[-1] == {"kind": "done", "posted": "https://github.com/whatever/dash/pull/7#review"}
@@ -186,7 +188,7 @@ async def test_review_job_posts_reply(store: FakeStore, queue: Queue) -> None:
 async def test_review_post_failure_is_an_error(store: FakeStore, queue: Queue) -> None:
     job = await review_job(store)
 
-    await worker_for(store, queue, FakeChat(["ok"]), FakeReviewer(fail=True)).handle(job)
+    await worker_for(store, queue, ScriptedModel(["ok"]), FakeReviewer(fail=True)).handle(job)
 
     got = [e async for e in queue.events("job")]
     assert got[-1] == {"kind": "error", "message": "github: forbidden"}
@@ -196,7 +198,7 @@ async def test_empty_review_is_not_posted(store: FakeStore, queue: Queue) -> Non
     reviewer = FakeReviewer()
     job = await review_job(store)
 
-    await worker_for(store, queue, FakeChat(["  "]), reviewer).handle(job)
+    await worker_for(store, queue, ScriptedModel(["  "]), reviewer).handle(job)
 
     assert reviewer.posts == []
     assert [e async for e in queue.events("job")][-1]["kind"] == "error"
@@ -246,6 +248,6 @@ async def test_notice_job_posts_notice_without_hermes(store: FakeStore, queue: Q
         {"repo": "whatever/dash", "number": 7, "head_sha": "abc", "notice": "too big"},
     )
 
-    await worker_for(store, queue, FakeChat([]), reviewer).handle(job)
+    await worker_for(store, queue, ScriptedModel(), reviewer).handle(job)
 
     assert reviewer.posts == [("whatever/dash", 7, "abc", "too big")]
