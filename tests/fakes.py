@@ -243,7 +243,9 @@ class FakeInboxStore:
 
     async def add_rule(self, tool: str) -> None:
         if not any(r.tool == tool for r in self.tool_rules):
-            self.tool_rules.append(ToolRule(id=next(self._ids), tool=tool, args={}))
+            self.tool_rules.append(
+                ToolRule(id=next(self._ids), tool=tool, args={}, created_at=datetime.now(UTC))
+            )
 
     async def rules(self) -> list[ToolRule]:
         return list(self.tool_rules)

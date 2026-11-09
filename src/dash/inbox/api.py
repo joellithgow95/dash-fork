@@ -43,7 +43,15 @@ def create_router(*, store: InboxStore, queue: Queue) -> APIRouter:
 
     @router.get("/rules")
     async def rules() -> list[dict[str, Any]]:
-        return [{"id": r.id, "tool": r.tool, "args": r.args} for r in await store.rules()]
+        return [
+            {
+                "id": r.id,
+                "tool": r.tool,
+                "args": r.args,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in await store.rules()
+        ]
 
     @router.get("/{item_id}")
     async def get_item(item_id: int) -> dict[str, Any]:

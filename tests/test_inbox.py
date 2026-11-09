@@ -194,7 +194,12 @@ async def test_allow_always_saves_a_rule_for_the_tool() -> None:
     assert r.ran == ["git status", "git push"]
     assert len(r.inbox.rows) == 1
     assert r.client.get("/api/inbox/rules").json() == [
-        {"id": r.inbox.tool_rules[0].id, "tool": "run_command", "args": {}}
+        {
+            "id": r.inbox.tool_rules[0].id,
+            "tool": "run_command",
+            "args": {},
+            "created_at": r.inbox.tool_rules[0].created_at.isoformat(),
+        }
     ]
 
     await r.chat("t3", "leave a note")
