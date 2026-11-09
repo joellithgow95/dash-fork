@@ -78,7 +78,7 @@ Resolving an approval that is already resolved SHALL return 200 with its existin
 
 ### Requirement: Allow always saves a rule for that tool
 
-Resolving an approval with `allow_always` SHALL save a rule for that tool, whatever its arguments. A later call to the same tool, in any conversation, SHALL run without asking. A call to another tool SHALL still ask. A rule saved with arguments, as the first version did, SHALL cover only a call with exactly those arguments. The worker SHALL read the saved rules at the start of each turn. The system SHALL list saved rules at `GET /api/inbox/rules` and delete one with `DELETE /api/inbox/rules/{id}`.
+Resolving an approval with `allow_always` SHALL save a rule for that tool, whatever its arguments, and a later call to it in any conversation SHALL run without asking. A rule that holds arguments, as the first version saved, SHALL cover only a call with exactly those arguments. A call to another tool SHALL still ask. Rules SHALL be listed at `GET /api/inbox/rules` and deleted with `DELETE /api/inbox/rules/{id}`.
 
 #### Scenario: A different command, same tool
 
