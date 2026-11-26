@@ -4,6 +4,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from dash.agent.workspace import DEFAULT_PROFILE
+
 
 @dataclass(frozen=True)
 class Approval:
@@ -19,8 +21,9 @@ class Approval:
 
 @dataclass(frozen=True)
 class TurnDeps:
-    """The conversation and job a turn runs for, and the calls saved rules let run unasked."""
+    """The conversation, job and workspace profile of a turn, and the calls saved rules allow."""
 
     conversation_id: uuid.UUID
     job_id: str
     approved: tuple[Approval, ...] = ()
+    profile: str = DEFAULT_PROFILE

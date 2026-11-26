@@ -21,6 +21,7 @@ data:
   {{- end }}
   AGENT_MCP_SERVERS: {{ $servers | toJson | quote }}
   AGENT_WEB_SEARCH: {{ ternary "on" "off" .Values.agent.webSearch | quote }}
+  WORKSPACE_PROFILES: {{ .Values.sandbox.profiles | toJson | quote }}
   {{- if .Values.sandbox.deploy }}
   SANDBOX_HOST: dash-sandbox
   {{- end }}
