@@ -30,8 +30,6 @@ spec:
                 - configMapRef:
                     name: dash-env
               env:
-                - name: SCRAPE_SOURCES
-                  value: {{ join " " .Values.scrape.sources | quote }}
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef: { name: {{ include "dash.postgresSecret" . }}, key: DASH_DATABASE_URL }

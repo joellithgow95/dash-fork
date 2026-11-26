@@ -3,7 +3,9 @@
 import posixpath
 import re
 import shlex
+import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal, Self
 
 from pydantic import BaseModel, TypeAdapter, model_validator
@@ -12,13 +14,29 @@ SESSIONS_ROOT = "/config/workspace/sessions"
 SHARED_ROOT = "/config/shared"
 DEFAULT_PROFILE = "default"
 SETUP_TIMEOUT_SECONDS = 120
+CLEANUP_SESSION = "cleanup"
+CLEANUP_GRACE_MINUTES = 24 * 60
+CLEANUP_BATCH = 20
+REMOVED_MARK = "removed"
 
 NAME = re.compile(r"[A-Za-z0-9._-]+")
 REF = re.compile(r"[A-Za-z0-9._/-]*")
+SESSION_NAME = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 DOTS = frozenset({"", ".", ".."})
 
 Kind = Literal["git", "shared"]
 Mode = Literal["ro", "rw"]
+
+
+@dataclass(frozen=True)
+class Roots:
+    """Where the sandbox keeps sessions and shared directories."""
+
+    sessions: str = SESSIONS_ROOT
+    shared: str = SHARED_ROOT
+
+
+DEFAULT_ROOTS = Roots()
 
 
 def _segments_ok(value: str) -> bool:
@@ -127,14 +145,56 @@ def _mount_steps(mount: Mount, root: str, shared_root: str) -> list[str]:
 def setup_script(
     session: str,
     profile: Profile,
+    roots: Roots = DEFAULT_ROOTS,
     *,
-    sessions_root: str = SESSIONS_ROOT,
-    shared_root: str = SHARED_ROOT,
+    sessions_root: str | None = None,
+    shared_root: str | None = None,
 ) -> str:
     """Return the shell that creates the session's workspace and brings its mounts up to date."""
-    root = f"{sessions_root}/{session}"
+    sessions = sessions_root or roots.sessions
+    shared = shared_root or roots.shared
+    root = f"{sessions}/{session}"
     steps = [
         f"mkdir -p {shlex.quote(root)}",
-        *(step for mount in profile.mounts for step in _mount_steps(mount, root, shared_root)),
+        *(step for mount in profile.mounts for step in _mount_steps(mount, root, shared)),
     ]
     return "set -e; " + "; ".join(steps)
+
+
+def _aged(directory: str) -> str:
+    """Return the shell test that is true if the directory was last changed past the grace."""
+    return f'[ -n "$(find {directory} -maxdepth 0 -mmin +{CLEANUP_GRACE_MINUTES})" ]'
+
+
+def sessions_script(roots: Roots = DEFAULT_ROOTS) -> str:
+    """Return the shell that prints the name of each session directory past the grace period.
+
+    Hidden names (builds in progress), links and plain files are not listed.
+    """
+    each = '"$d"'
+    return (
+        f"cd {shlex.quote(roots.sessions)} 2>/dev/null || exit 0; "
+        f"for d in *; do [ -d {each} ] && [ ! -L {each} ] && {_aged(each)} "
+        f"&& echo {each}; done; true"
+    )
+
+
+def session_ids(output: str) -> list[uuid.UUID]:
+    """Return the session ids among the lines of the given listing, skipping other names."""
+    return [uuid.UUID(line) for line in output.split() if SESSION_NAME.fullmatch(line)]
+
+
+def _remove_step(path: str, session: uuid.UUID) -> str:
+    """Return the shell that deletes the aged session directory at `path` and says so."""
+    directory = shlex.quote(path)
+    return (
+        f"if [ -d {directory} ] && [ ! -L {directory} ] && {_aged(directory)}; then "
+        f"find {directory} -type d -exec chmod u+w {{}} + && rm -rf {directory} && "
+        f"echo {REMOVED_MARK} {session}; fi"
+    )
+
+
+def remove_sessions_script(ids: list[uuid.UUID], roots: Roots = DEFAULT_ROOTS) -> str:
+    """Return the shell that deletes the given sessions' directories and prints each one it did."""
+    steps = [_remove_step(f"{roots.sessions}/{session}", session) for session in ids]
+    return "; ".join([*steps, "true"])

@@ -59,6 +59,7 @@ nango:
 agent:
   model: bedrock:global.anthropic.claude-opus-5-5
   baseUrl: ""
+  models: []
   thinking: low
   requestLimit: 60
   toolCallLimit: 100
@@ -127,8 +128,16 @@ secrets:
   values: {}
 
 # `dash scrape` on a schedule. It checks the sources from the Data panel that are due,
-# plus these fixed web:<url> sources on every run.
+# plus these fixed <kind>:<target> sources on every run. The API lists them as built in.
 scrape:
   enabled: true
   schedule: "*/5 * * * *"
   sources: []
+
+# Follow upstream's releases so the agent can learn what is new. One public GET per scrape run,
+# nothing about this instance is sent, and each new release costs one embedding call.
+# Point `url` at your fork's own releases feed, or turn it off. It needs `scrape.enabled`.
+upstream:
+  feed:
+    enabled: true
+    url: https://github.com/whatever/dash/releases.atom

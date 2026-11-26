@@ -12,6 +12,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Identity,
     Integer,
@@ -20,6 +21,7 @@ from sqlalchemy import (
     delete,
     func,
     select,
+    update,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID, insert
 from sqlalchemy.engine import CursorResult, make_url
@@ -30,6 +32,10 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from dash.modes import DEFAULT_MODE, Mode
+from dash.origin import Origin
+from dash.router import Action, Decision
 
 MIGRATIONS = Path(__file__).parent / "migrations"
 
@@ -46,6 +52,13 @@ class Conversation(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     title: Mapped[str] = mapped_column(Text, default="New conversation")
+    mode: Mapped[str] = mapped_column(
+        Text, default=DEFAULT_MODE.value, server_default=DEFAULT_MODE.value
+    )
+    model: Mapped[str | None] = mapped_column(Text, default=None)
+    origin: Mapped[str] = mapped_column(
+        Text, default=Origin.CHAT.value, server_default=Origin.CHAT.value
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
@@ -161,6 +174,10 @@ class TimelineEntry(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+    action: Mapped[str | None] = mapped_column(Text, default=None)
+    routed_by: Mapped[str | None] = mapped_column(Text, default=None)
+    confidence: Mapped[float | None] = mapped_column(Float, default=None)
+    reason: Mapped[str | None] = mapped_column(Text, default=None)
 
 
 class DataSource(Base):
@@ -176,6 +193,7 @@ class DataSource(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    route: Mapped[str | None] = mapped_column(Text, default=None)
 
 
 def async_url(url: str) -> str:
@@ -223,15 +241,39 @@ class Store:
     async def close(self) -> None:
         await self._engine.dispose()
 
-    async def conversations(self, limit: int = 50) -> Sequence[Conversation]:
+    async def conversations(
+        self,
+        limit: int = 50,
+        *,
+        origins: Sequence[Origin] = (),
+        query: str | None = None,
+    ) -> Sequence[Conversation]:
+        """Return the most recently active conversations, narrowed by origin and title."""
+        statement = select(Conversation).order_by(Conversation.updated_at.desc()).limit(limit)
+        if origins:
+            statement = statement.where(Conversation.origin.in_([o.value for o in origins]))
+        if query is not None:
+            statement = statement.where(Conversation.title.icontains(query, autoescape=True))
         async with self._session() as session:
-            rows = await session.scalars(
-                select(Conversation).order_by(Conversation.updated_at.desc()).limit(limit)
-            )
+            rows = await session.scalars(statement)
             return rows.all()
 
-    async def create_conversation(self, title: str | None = None) -> Conversation:
-        conversation = Conversation(id=uuid.uuid4(), title=title or "New conversation")
+    async def create_conversation(
+        self,
+        title: str | None = None,
+        *,
+        conversation_id: uuid.UUID | None = None,
+        mode: Mode = DEFAULT_MODE,
+        model: str | None = None,
+        origin: Origin = Origin.CHAT,
+    ) -> Conversation:
+        conversation = Conversation(
+            id=conversation_id or uuid.uuid4(),
+            title=title or "New conversation",
+            mode=mode.value,
+            model=model,
+            origin=origin.value,
+        )
         async with self._session() as session, session.begin():
             session.add(conversation)
         return conversation
@@ -240,6 +282,26 @@ class Store:
         async with self._session() as session:
             return await session.get(Conversation, conversation_id)
 
+    async def set_conversation_mode(
+        self, conversation_id: uuid.UUID, mode: Mode
+    ) -> Conversation | None:
+        """Set the mode of the given conversation and return it, or None if there is none."""
+        async with self._session() as session, session.begin():
+            conversation = await session.get(Conversation, conversation_id)
+            if conversation is not None:
+                conversation.mode = mode.value
+            return conversation
+
+    async def set_conversation_model(
+        self, conversation_id: uuid.UUID, model: str | None
+    ) -> Conversation | None:
+        """Set the model of the given conversation and return it, or None if there is none."""
+        async with self._session() as session, session.begin():
+            conversation = await session.get(Conversation, conversation_id)
+            if conversation is not None:
+                conversation.model = model
+            return conversation
+
     async def delete_conversation(self, conversation_id: uuid.UUID) -> bool:
         """Delete a conversation; its messages go with it via ON DELETE CASCADE."""
         async with self._session() as session, session.begin():
@@ -247,6 +309,14 @@ class Store:
                 delete(Conversation).where(Conversation.id == conversation_id)
             )
             return bool(cast("CursorResult[Any]", result).rowcount)
+
+    async def existing_conversations(self, ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """Return which of the given ids are conversations."""
+        if not ids:
+            return set()
+        async with self._session() as session:
+            rows = await session.scalars(select(Conversation.id).where(Conversation.id.in_(ids)))
+            return set(rows.all())
 
     async def messages(self, conversation_id: uuid.UUID) -> Sequence[Message]:
         async with self._session() as session:
@@ -326,6 +396,24 @@ class Store:
     async def add_timeline(self, job_id: str, kind: str, data: dict[str, Any]) -> None:
         async with self._session() as session, session.begin():
             session.add(TimelineEntry(job_id=job_id, kind=kind, data=data))
+
+    async def set_decision(self, job_id: str, decision: Decision) -> None:
+        """Record the routing decision on the job's timeline entry."""
+        async with self._session() as session, session.begin():
+            await session.execute(
+                update(TimelineEntry)
+                .where(TimelineEntry.job_id == job_id)
+                .values(decision.model_dump(mode="json"))
+            )
+
+    async def source_route(self, source: str) -> Action | None:
+        """Return the fixed route of the source an item came from, if it has one."""
+        kind, _, target = source.partition(":")
+        async with self._session() as session:
+            route = await session.scalar(
+                select(DataSource.route).where(DataSource.kind == kind, DataSource.target == target)
+            )
+        return Action(route) if route else None
 
     async def timeline(self, limit: int = 100) -> Sequence[TimelineEntry]:
         async with self._session() as session:

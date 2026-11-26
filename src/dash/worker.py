@@ -2,7 +2,7 @@
 
 `chat` jobs recall memories, run an agent turn, stream it and store new memories.
 `resume` jobs continue a turn once a person has answered every approval it waited on.
-`update` jobs (from `dash scrape`) store a real-world item as a memory.
+`update` jobs (from `dash scrape`) are ignored, flagged or stored as a memory.
 """
 
 import asyncio
@@ -16,12 +16,23 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from pydantic_ai import CancellationToken, Conversation, DeferredToolResults
+from pydantic_ai.models import Model
 from redis.exceptions import RedisError
 
 from dash.agent import Delta, Turn, history
 from dash.agent.answers import answers
 from dash.agent.deps import Approval, TurnDeps
 from dash.agent.engine import OnDelta
+from dash.agent.sandbox import CommandResult
+from dash.agent.workspace import (
+    CLEANUP_BATCH,
+    CLEANUP_SESSION,
+    REMOVED_MARK,
+    Profile,
+    remove_sessions_script,
+    session_ids,
+    sessions_script,
+)
 from dash.config import DEFAULT_TURN_TIMEOUT_SECONDS
 from dash.db import Store
 from dash.inbox import APPROVAL, APPROVAL_HOURS
@@ -33,19 +44,22 @@ from dash.memory import (
     Extractor,
     system_prompt,
 )
-from dash.queue import RESUME, REVIEW, UPDATE, Job, Queue
+from dash.modes import DEFAULT_MODE, PLAN_HINT, Mode, effective_mode
+from dash.queue import UPDATE, Job, Queue
+from dash.router import Action, route
 from dash.sources.common import Item
 
 log = logging.getLogger(__name__)
 
-# Coalesce deltas so a fast model doesn't write one Redis entry per token.
 FLUSH_CHARS = 48
+FLAGGED = "flagged"
 RETRY_SECONDS = 2
 LEASE_RENEW_SECONDS = 30
 SLOW_JOB_SECONDS = 5 * 60
 TIMEOUT_MESSAGE = "The job timed out."
 STOP_POLL_SECONDS = 0.5
 SWEEP_SECONDS = 60
+RECONCILE_SECONDS = 60 * 60
 
 
 def record(log: list[dict[str, Any]], kind: str, data: Mapping[str, Any]) -> None:
@@ -67,11 +81,16 @@ class AgentRunner(Protocol):
         on_delta: OnDelta,
         cancel: CancellationToken,
         answers: DeferredToolResults | None = None,
+        model: Model | str | None = None,
     ) -> Turn: ...
 
 
 class Reviewer(Protocol):
     async def post(self, repo: str, number: int, head_sha: str, body: str) -> str: ...
+
+
+class SandboxRunner(Protocol):
+    async def run(self, command: str, *, session: str, profile: Profile) -> CommandResult: ...
 
 
 class Worker:
@@ -86,6 +105,9 @@ class Worker:
         extractor: Extractor,
         top_k: int,
         reviewer: Reviewer | None = None,
+        models: Mapping[str, Model | str] | None = None,
+        allow_skip: bool = True,
+        sandbox: SandboxRunner | None = None,
         turn_timeout_seconds: float = DEFAULT_TURN_TIMEOUT_SECONDS,
     ) -> None:
         self.store = store
@@ -96,7 +118,11 @@ class Worker:
         self.extractor = extractor
         self.top_k = top_k
         self.reviewer = reviewer
+        self.models = models or {}
+        self.allow_skip = allow_skip
+        self.sandbox = sandbox
         self.turn_timeout_seconds = turn_timeout_seconds
+        self.reconciled_at: datetime | None = None
         self.name = f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}"
 
     async def recall(self, text: str) -> list[str]:
@@ -123,21 +149,27 @@ class Worker:
         return stored
 
     async def handle(self, job: Job) -> None:
-        # Every inbound job lands on the LIVE timeline before it runs.
         data = (
             {"conversation_id": job.conversation_id, **job.data}
             if job.conversation_id
             else job.data
         )
         await self.store.add_timeline(job.job_id, job.kind, data)
-        if job.kind == UPDATE:
-            await self.handle_update(job)
-        elif job.kind == REVIEW:
+        source_route = (
+            await self.store.source_route(str(job.data.get("source", "")))
+            if job.kind == UPDATE
+            else None
+        )
+        decision = route(job, source_route)
+        await self.store.set_decision(job.job_id, decision)
+        if decision.action == Action.REVIEW:
             await self.handle_review(job)
-        elif job.kind == RESUME:
+        elif decision.action == Action.RESUME:
             await self.handle_resume(job)
-        else:
+        elif decision.action == Action.CHAT:
             await self.handle_chat(job)
+        else:
+            await self.handle_update(job, decision.action)
 
     async def handle_review(self, job: Job) -> None:
         notice = job.data.get("notice")
@@ -161,7 +193,10 @@ class Worker:
         await self.queue.emit(job.job_id, "done", posted=url)
         log.info("posted review %s", url)
 
-    async def handle_update(self, job: Job) -> None:
+    async def handle_update(self, job: Job, action: Action) -> None:
+        if action == Action.IGNORE:
+            await self.queue.emit(job.job_id, "done", stored=False)
+            return
         item = Item.from_dict(job.data)
         text = item.text()
         embedding = await self.embedder.embed(text)
@@ -170,11 +205,18 @@ class Worker:
             await self.queue.emit(job.job_id, "done", stored=False)
             return
         source_kind = item.source.split(":", 1)[0]
-        await self.store.add_memory(
-            text, embedding, source="scrape", tags=[source_kind, item.source]
-        )
+        tags = [source_kind, item.source, *([FLAGGED] if action == Action.FLAG else [])]
+        await self.store.add_memory(text, embedding, source="scrape", tags=tags)
         await self.queue.emit(job.job_id, "done", stored=True)
         log.info("stored update from %s: %s", item.source, item.title)
+
+    def chat_instructions(self, memories: list[str], mode: Mode = DEFAULT_MODE) -> str | None:
+        """Return a turn's instructions: recalled memories and mode guidance."""
+        parts = [
+            system_prompt(memories),
+            PLAN_HINT if mode == Mode.PLAN else None,
+        ]
+        return "\n\n".join(part for part in parts if part) or None
 
     async def conversation(
         self, conversation_id: uuid.UUID, earlier: list[tuple[str, str]]
@@ -196,6 +238,19 @@ class Worker:
         if supersede:
             await self.inbox.supersede(conversation_id)
         return answers(pending, await self.inbox.conversation_approvals(conversation_id))
+
+    async def turn_model(self, conversation_id: uuid.UUID, *, dreaming: bool) -> Model | str | None:
+        """Return the model a turn runs on: the conversation's, or None for the default."""
+        if dreaming:
+            return None
+        conversation = await self.store.conversation(conversation_id)
+        return self.models.get(conversation.model) if conversation and conversation.model else None
+
+    async def turn_mode(self, conversation_id: uuid.UUID, *, dreaming: bool) -> Mode:
+        """Return the mode a turn starts under: the conversation's, and the default for a dream."""
+        conversation = None if dreaming else await self.store.conversation(conversation_id)
+        stored = Mode(conversation.mode) if conversation else DEFAULT_MODE
+        return effective_mode(stored, allow_skip=self.allow_skip)
 
     async def watch_stop(self, job_id: str, cancel: CancellationToken) -> None:
         """Cancel the turn once someone asks to stop the given job."""
@@ -269,7 +324,6 @@ class Worker:
 
         With `finish` false the turn does not end the job: its caller reports the outcome.
         """
-        # Everything the UI is shown, in order, so the reply can be rebuilt after a reload.
         trail: list[dict[str, Any]] = []
 
         async def emit(kind: str, **data: Any) -> None:
@@ -303,7 +357,13 @@ class Worker:
                 await emit(delta.kind, **delta.data)
 
         approved = tuple(Approval(r.tool, r.args) for r in await self.inbox.rules())
-        deps = TurnDeps(conversation_id, job.job_id, approved)
+        mode = await self.turn_mode(conversation_id, dreaming=False)
+        model = await self.turn_model(conversation_id, dreaming=False)
+
+        async def emit_event(kind: str, data: dict[str, Any]) -> None:
+            await emit(kind, **data)
+
+        deps = TurnDeps(conversation_id, job.job_id, approved, mode=mode, on_event=emit_event)
         cancel = CancellationToken()
         watcher = asyncio.create_task(self.watch_stop(job.job_id, cancel))
         try:
@@ -311,10 +371,11 @@ class Worker:
                 conversation,
                 prompt,
                 deps=deps,
-                instructions=system_prompt(memories or []),
+                instructions=self.chat_instructions(memories or [], mode),
                 on_delta=on_delta,
                 cancel=cancel,
                 answers=decided,
+                model=model,
             )
         except Exception as ex:
             log.exception("agent turn failed")
@@ -338,6 +399,7 @@ class Worker:
                     "args": call.args,
                     "tool_call_id": call.tool_call_id,
                     "label": call.label,
+                    **({"audit": call.audit.model_dump(mode="json")} if call.audit else {}),
                 },
                 conversation_id=conversation_id,
                 job_id=job.job_id,
@@ -366,9 +428,10 @@ class Worker:
         return text, turn
 
     async def sweep(self, now: datetime | None = None) -> None:
-        """Expire stale approvals and prune dead queue consumers."""
+        """Expire stale approvals, remove deleted workspaces and prune dead consumers."""
         now = now or datetime.now(UTC)
         await self.expire_approvals(now)
+        await self.reconcile_sessions(now)
         await self.prune_consumers()
 
     async def prune_consumers(self) -> None:
@@ -380,6 +443,40 @@ class Worker:
             return
         if removed:
             log.info("removed %d stale consumers", removed)
+
+    async def reconcile_sessions(self, now: datetime) -> None:
+        """Delete the sandbox directories of deleted conversations, at most once an hour."""
+        if self.sandbox is None:
+            return
+        if self.reconciled_at and now - self.reconciled_at < timedelta(seconds=RECONCILE_SECONDS):
+            return
+        self.reconciled_at = now
+        try:
+            removed = await self.remove_orphan_sessions(self.sandbox)
+        except Exception:
+            log.exception("workspace cleanup failed")
+            return
+        if removed:
+            log.info("removed %d workspaces of deleted conversations", removed)
+
+    async def remove_orphan_sessions(self, sandbox: SandboxRunner) -> int:
+        """Delete up to a batch of old session directories with no conversation, and count them."""
+        listing = await self.sandbox_sh(sandbox, sessions_script())
+        found = session_ids(listing.output)
+        alive = await self.store.existing_conversations(found)
+        orphans = [session for session in found if session not in alive][:CLEANUP_BATCH]
+        if not orphans:
+            return 0
+        removal = await self.sandbox_sh(sandbox, remove_sessions_script(orphans))
+        return removal.output.count(f"{REMOVED_MARK} ")
+
+    @staticmethod
+    async def sandbox_sh(sandbox: SandboxRunner, command: str) -> CommandResult:
+        """Run the command in the sandbox and raise RuntimeError if it fails."""
+        result = await sandbox.run(command, session=CLEANUP_SESSION, profile=Profile(github=False))
+        if result.exit_code != 0:
+            raise RuntimeError(f"cleanup failed ({result.exit_code}): {result.output[-500:]}")
+        return result
 
     async def expire_approvals(self, now: datetime) -> None:
         """Expire approvals nobody answered in time."""
@@ -429,6 +526,7 @@ class Worker:
         level = logging.WARNING if elapsed > SLOW_JOB_SECONDS else logging.INFO
         log.log(level, "job %s (%s) took %.1f s", job.job_id, job.kind, elapsed)
         await self.queue.ack(job)
+
     async def run(self, stop: asyncio.Event | None = None) -> None:
         await self.queue.ensure_group()
         log.info("worker %s waiting for jobs", self.name)

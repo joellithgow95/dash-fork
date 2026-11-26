@@ -3,30 +3,54 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from dash.config import Settings
-from dash.db import Memory, Store
+from dash.db import Conversation, Memory, Store
 from dash.memory import Embedder
+from dash.model_catalog import DEFAULT_MODEL, ModelCatalog
+from dash.modes import DEFAULT_MODE, Mode
 from dash.nango import Nango
+from dash.origin import Origin
 from dash.queue import Queue
 
 STATIC = Path(__file__).parent / "static"
+DEFAULT_CONVERSATIONS = 50
+MAX_CONVERSATIONS = 200
 
 
 class NewMessage(BaseModel):
     content: str = Field(min_length=1, max_length=100_000)
 
 
+class ModeChange(BaseModel):
+    mode: Mode
+
+
+class ModelChange(BaseModel):
+    model: str
+
+
 class NewMemory(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
     tags: list[str] = Field(default_factory=list[str])
+
+
+def conversation_json(conversation: Conversation) -> dict[str, Any]:
+    return {
+        "id": str(conversation.id),
+        "title": conversation.title,
+        "mode": conversation.mode,
+        "model": conversation.model,
+        "origin": conversation.origin,
+        "updated_at": conversation.updated_at.isoformat(),
+    }
 
 
 def memory_json(memory: Memory, distance: float | None = None) -> dict[str, Any]:
@@ -48,8 +72,10 @@ def create_app(
     queue: Queue,
     embedder: Embedder,
     nango: Nango,
+    models: ModelCatalog | None = None,
     public: dict[str, str] | None = None,
     routers: Sequence[APIRouter] = (),
+    allow_skip: bool = True,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="dash", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -70,19 +96,68 @@ def create_app(
 
     @app.get("/api/config")
     async def config() -> dict[str, Any]:
-        return {"nango": nango.enabled, **(public or {})}
+        return {"nango": nango.enabled, "allow_skip": allow_skip, **(public or {})}
 
     @app.get("/api/conversations")
-    async def conversations() -> list[dict[str, Any]]:
-        return [
-            {"id": str(c.id), "title": c.title, "updated_at": c.updated_at.isoformat()}
-            for c in await store.conversations()
-        ]
+    async def conversations(
+        origin: Annotated[list[Origin] | None, Query()] = None,
+        q: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=MAX_CONVERSATIONS)] = DEFAULT_CONVERSATIONS,
+    ) -> list[dict[str, Any]]:
+        rows = await store.conversations(limit, origins=origin or (), query=q)
+        return [conversation_json(c) for c in rows]
 
     @app.post("/api/conversations", status_code=201)
-    async def create_conversation() -> dict[str, str]:
+    async def create_conversation() -> dict[str, Any]:
         conversation = await store.create_conversation()
-        return {"id": str(conversation.id), "title": conversation.title}
+        return {
+            "id": str(conversation.id),
+            "title": conversation.title,
+            "mode": conversation.mode,
+            "model": conversation.model,
+            "origin": conversation.origin,
+        }
+
+    @app.get("/api/conversations/{conversation_id}")
+    async def get_conversation(conversation_id: uuid.UUID) -> dict[str, Any]:
+        conversation = await store.conversation(conversation_id)
+        if conversation is None:
+            raise HTTPException(404, "No such conversation.")
+        return conversation_json(conversation)
+
+    @app.put("/api/conversations/{conversation_id}/mode")
+    async def set_mode(conversation_id: uuid.UUID, body: ModeChange) -> dict[str, Any]:
+        if body.mode == Mode.DANGEROUSLY_SKIP and not allow_skip:
+            raise HTTPException(422, "dangerously_skip is disabled by AGENT_ALLOW_SKIP.")
+        conversation = await store.set_conversation_mode(conversation_id, body.mode)
+        if conversation is None:
+            raise HTTPException(404, "No such conversation.")
+        return conversation_json(conversation)
+
+    @app.get("/api/models")
+    async def list_models() -> list[dict[str, str]]:
+        return (models or ModelCatalog()).listing()
+
+    @app.put("/api/conversations/{conversation_id}/model")
+    async def set_model(conversation_id: uuid.UUID, body: ModelChange) -> dict[str, Any]:
+        known = body.model == DEFAULT_MODEL or (models or ModelCatalog()).holds(body.model)
+        if not known:
+            raise HTTPException(422, f"No such model: {body.model}.")
+        stored = None if body.model == DEFAULT_MODEL else body.model
+        conversation = await store.set_conversation_model(conversation_id, stored)
+        if conversation is None:
+            raise HTTPException(404, "No such conversation.")
+        return conversation_json(conversation)
+
+    @app.post("/api/conversations/{conversation_id}/plan/approve")
+    async def approve_plan(conversation_id: uuid.UUID) -> dict[str, Any]:
+        conversation = await store.conversation(conversation_id)
+        if conversation is None:
+            raise HTTPException(404, "No such conversation.")
+        if conversation.mode != Mode.PLAN:
+            raise HTTPException(409, "The conversation is not in plan mode.")
+        approved = await store.set_conversation_mode(conversation_id, DEFAULT_MODE)
+        return conversation_json(approved or conversation)
 
     @app.delete("/api/conversations/{conversation_id}", status_code=204)
     async def delete_conversation(conversation_id: uuid.UUID) -> None:
@@ -141,6 +216,10 @@ def create_app(
                 "kind": e.kind,
                 "data": e.data,
                 "created_at": e.created_at.isoformat() if e.created_at else None,
+                "action": e.action,
+                "routed_by": e.routed_by,
+                "confidence": e.confidence,
+                "reason": e.reason,
             }
             for e in await store.timeline()
         ]
@@ -210,6 +289,7 @@ def create_production_app() -> FastAPI:
     store = Store.from_url(settings.database_url)
     queue = Queue.from_url(settings.redis_url)
     nango = Nango(settings.nango_url, settings.nango_secret_key)
+    models = ModelCatalog.parse(settings.agent_models)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -223,6 +303,8 @@ def create_production_app() -> FastAPI:
         queue=queue,
         embedder=Bedrock(settings.embed_model, settings.extract_model),
         nango=nango,
+        models=models,
+        allow_skip=settings.agent_allow_skip,
         public={
             "nango_host": settings.nango_public_url or settings.nango_url,
             "nango_connect_url": settings.nango_connect_url,
@@ -233,7 +315,9 @@ def create_production_app() -> FastAPI:
                 api=GitHubApi(),
                 public_url=settings.public_url,
             ),
-            create_sources_router(store=SourceStore(store.sessions)),
+            create_sources_router(
+                store=SourceStore(store.sessions), configured=settings.scrape_sources
+            ),
             create_webhook_router(store=store, queue=queue, secret=settings.webhook_secret),
             create_inbox_router(store=InboxStore(store.sessions), queue=queue),
         ],

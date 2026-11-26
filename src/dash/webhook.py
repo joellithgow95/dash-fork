@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from dash.db import Store
+from dash.origin import Origin
 from dash.queue import Queue
 
 PR_ACTIONS = frozenset({"opened", "reopened", "synchronize", "ready_for_review"})
@@ -138,7 +139,7 @@ def create_router(*, store: Store, queue: Queue, secret: str) -> APIRouter:
         return await enqueue(f"review {pr} @ {event['head_sha'][:7]}", target, prompt)
 
     async def enqueue(title: str, target: dict[str, Any], prompt: str = "") -> Response:
-        conversation = await store.create_conversation(title)
+        conversation = await store.create_conversation(title, origin=Origin.REVIEW)
         await store.add_message(conversation.id, "user", prompt or target["notice"])
         job_id = await queue.enqueue_review(str(conversation.id), target)
         return Response(

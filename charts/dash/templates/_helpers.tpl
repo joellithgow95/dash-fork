@@ -23,6 +23,9 @@ envFrom:
       name: dash-env
   - secretRef:
       name: dash-bedrock
+  - secretRef:
+      name: dash-agent
+      optional: true
 env:
   - name: DATABASE_URL
     valueFrom:

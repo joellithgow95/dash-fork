@@ -118,10 +118,11 @@ async def _worker() -> None:
     from pydantic_ai.toolsets import AbstractToolset
 
     from dash.agent import Engine, build_agent, build_model, mcp
+    from dash.agent.classifier import LlmClassifier
     from dash.agent.deps import TurnDeps
     from dash.agent.policy import ToolPolicy
     from dash.agent.sandbox import Sandbox, private_key_copy
-    from dash.agent.tools import inbox_tools, memory_tools, sandbox_tools, web_tools
+    from dash.agent.tools import inbox_tools, memory_tools, sandbox_tools, source_tools, web_tools
     from dash.agent.web import Fetcher
     from dash.agent.workspace import parse_profiles
     from dash.db import Store
@@ -129,7 +130,9 @@ async def _worker() -> None:
     from dash.github.review import GitHubReviewer
     from dash.inbox.db import InboxStore
     from dash.memory import Bedrock
+    from dash.model_catalog import ModelCatalog
     from dash.queue import Queue
+    from dash.sources.db import SourceStore
     from dash.worker import Worker
 
     settings = Settings.from_env()
@@ -140,7 +143,10 @@ async def _worker() -> None:
 
     bedrock = Bedrock(settings.embed_model, settings.extract_model)
     model = build_model(settings.agent_model, settings.agent_base_url, settings.agent_api_key)
+    choices = ModelCatalog.parse(settings.agent_models).choices
+    models = {c.id: build_model(c.model, c.base_url, c.api_key()) for c in choices}
     policy = ToolPolicy.parse(settings.agent_tool_policy)
+    classifier = LlmClassifier(f"bedrock:{settings.extract_model}", settings.agent_auto_timeout)
     servers = [mcp.ServerTools.connect(s) for s in mcp.parse(settings.agent_mcp_servers)]
     queue = Queue.from_url(settings.redis_url)
     async with (
@@ -148,10 +154,12 @@ async def _worker() -> None:
         httpx.AsyncClient(timeout=20, headers={"User-Agent": "dash"}) as http,
     ):
         inbox = InboxStore(store.sessions)
+        sandbox = None
         toolsets: list[AbstractToolset[TurnDeps]] = [
             web_tools(Fetcher(http)),
             memory_tools(store, bedrock),
             inbox_tools(inbox),
+            source_tools(SourceStore(store.sessions)),
         ]
         if settings.sandbox_host:
             key = private_key_copy(Path(settings.sandbox_key_path))
@@ -163,6 +171,7 @@ async def _worker() -> None:
             model,
             toolsets=toolsets,
             policy=policy,
+            classifier=classifier,
             web_search=settings.agent_web_search,
             thinking=settings.agent_thinking,
         )
@@ -170,7 +179,7 @@ async def _worker() -> None:
             request_limit=settings.agent_request_limit,
             tool_calls_limit=settings.agent_tool_call_limit,
         )
-        engine = Engine(agent, limits, servers=servers, policy=policy)
+        engine = Engine(agent, limits, servers=servers, policy=policy, classifier=classifier)
         try:
             await Worker(
                 store=store,
@@ -181,6 +190,9 @@ async def _worker() -> None:
                 extractor=bedrock,
                 top_k=settings.memory_top_k,
                 reviewer=GitHubReviewer(GitHubStore(store.sessions)),
+                models=models,
+                allow_skip=settings.agent_allow_skip,
+                sandbox=sandbox,
                 turn_timeout_seconds=settings.turn_timeout_seconds,
             ).run(stop)
         finally:

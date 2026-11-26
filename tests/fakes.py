@@ -10,6 +10,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaThinkingCalls, DeltaTool
 from pydantic_ai.toolsets import AbstractToolset
 
 from dash.agent import Engine, build_agent
+from dash.agent.classifier import Classification, ToolClassifier
 from dash.agent.deps import TurnDeps
 from dash.agent.mcp import ServerTools
 from dash.agent.policy import ToolPolicy
@@ -26,7 +27,11 @@ from dash.db import (
 from dash.github.api import Installation, NewApp
 from dash.github.db import APP, INSTALLATION, PROVIDER
 from dash.inbox import APPROVAL, DENY, DISMISSED, EXPIRED, MESSAGE, OPEN, RESOLVED, SUPERSEDED
+from dash.modes import DEFAULT_MODE, Mode
+from dash.origin import Origin
+from dash.router import Action, Decision
 from dash.sources.common import Source
+from dash.sources.db import SourceFilter
 
 models.ALLOW_MODEL_REQUESTS = False
 
@@ -43,16 +48,58 @@ class FakeStore:
         self.msgs: list[Message] = []
         self.mems: list[Memory] = []
         self.timeline_rows: list[TimelineEntry] = []
+        self.routes: dict[str, Action] = {}
         self.histories: dict[uuid.UUID, dict[str, Any]] = {}
         self._ids = itertools.count(1)
 
-    async def conversations(self, limit: int = 50) -> list[Conversation]:
-        return list(self.convs.values())[:limit]
+    async def conversations(
+        self,
+        limit: int = 50,
+        *,
+        origins: Sequence[Origin] = (),
+        query: str | None = None,
+    ) -> list[Conversation]:
+        return [
+            c
+            for c in self.convs.values()
+            if (not origins or c.origin in origins)
+            and (query is None or query.lower() in c.title.lower())
+        ][:limit]
 
-    async def create_conversation(self, title: str | None = None) -> Conversation:
-        c = Conversation(id=uuid.uuid4(), title=title or "New conversation")
-        c.updated_at = datetime.now(UTC)
+    async def create_conversation(
+        self,
+        title: str | None = None,
+        *,
+        conversation_id: uuid.UUID | None = None,
+        mode: Mode = DEFAULT_MODE,
+        model: str | None = None,
+        origin: Origin = Origin.CHAT,
+    ) -> Conversation:
+        c = Conversation(
+            id=conversation_id or uuid.uuid4(),
+            title=title or "New conversation",
+            mode=mode.value,
+            model=model,
+            origin=origin.value,
+        )
+        c.created_at = c.updated_at = datetime.now(UTC)
         self.convs[c.id] = c
+        return c
+
+    async def set_conversation_mode(
+        self, conversation_id: uuid.UUID, mode: Mode
+    ) -> Conversation | None:
+        c = self.convs.get(conversation_id)
+        if c is not None:
+            c.mode = mode.value
+        return c
+
+    async def set_conversation_model(
+        self, conversation_id: uuid.UUID, model: str | None
+    ) -> Conversation | None:
+        c = self.convs.get(conversation_id)
+        if c is not None:
+            c.model = model
         return c
 
     async def conversation(self, conversation_id: uuid.UUID) -> Conversation | None:
@@ -64,6 +111,9 @@ class FakeStore:
         self.msgs = [m for m in self.msgs if m.conversation_id != conversation_id]
         self.histories.pop(conversation_id, None)
         return True
+
+    async def existing_conversations(self, ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        return {i for i in ids if i in self.convs}
 
     async def messages(self, conversation_id: uuid.UUID) -> list[Message]:
         return [m for m in self.msgs if m.conversation_id == conversation_id]
@@ -131,6 +181,14 @@ class FakeStore:
 
     async def timeline(self, limit: int = 100) -> list[TimelineEntry]:
         return self.timeline_rows[::-1][:limit]
+
+    async def set_decision(self, job_id: str, decision: Decision) -> None:
+        for row in (r for r in self.timeline_rows if r.job_id == job_id):
+            for key, value in decision.model_dump(mode="json").items():
+                setattr(row, key, value)
+
+    async def source_route(self, source: str) -> Action | None:
+        return self.routes.get(source)
 
     async def delete_memory(self, memory_id: int) -> bool:
         before = len(self.mems)
@@ -256,6 +314,26 @@ class FakeInboxStore:
         return len(self.tool_rules) < before
 
 
+class FakeClassifier:
+    """A classifier that answers with a set verdict, or raises, and records what it was asked."""
+
+    def __init__(
+        self, verdict: Classification | None = None, fail: Exception | None = None
+    ) -> None:
+        self.verdict = verdict
+        self.fail = fail
+        self.asked: list[tuple[str, dict[str, Any]]] = []
+
+    async def classify(self, tool: str, args: dict[str, Any]) -> Classification:
+        """Record the call, then raise the set failure or return the set verdict."""
+        self.asked.append((tool, args))
+        if self.fail is not None:
+            raise self.fail
+        if self.verdict is None:
+            raise RuntimeError("no verdict set")
+        return self.verdict
+
+
 class ScriptedModel:
     """A model that streams one scripted response per request and records what it was sent."""
 
@@ -281,11 +359,14 @@ class ScriptedModel:
         *,
         policy: ToolPolicy | None = None,
         servers: Sequence[ServerTools] = (),
+        classifier: ToolClassifier | None = None,
     ) -> Engine:
         """Return an engine that answers with this model."""
         model = FunctionModel(stream_function=self.stream)
-        agent = build_agent(model, toolsets=toolsets, policy=policy)
-        return Engine(agent, limits or UsageLimits(), servers=servers, policy=policy)
+        agent = build_agent(model, toolsets=toolsets, policy=policy, classifier=classifier)
+        return Engine(
+            agent, limits or UsageLimits(), servers=servers, policy=policy, classifier=classifier
+        )
 
 
 class FakeGitHubStore:
@@ -379,18 +460,38 @@ class FakeSourceStore:
 
     def __init__(self) -> None:
         self.rows: dict[int, DataSource] = {}
+        self.item_at: dict[str, datetime] = {}
         self._ids = itertools.count(1)
 
     async def sources(self) -> list[DataSource]:
         return list(self.rows.values())
 
-    async def add(self, source: Source, every_minutes: int) -> DataSource:
+    async def page(self, where: SourceFilter, after_id: int, limit: int) -> list[DataSource]:
+        matching = [r for r in sorted(self.rows.values(), key=lambda r: r.id) if r.id > after_id]
+        return [r for r in matching if self._keeps(where, r)][:limit]
+
+    async def count(self, where: SourceFilter) -> int:
+        return sum(self._keeps(where, r) for r in self.rows.values())
+
+    @staticmethod
+    def _keeps(where: SourceFilter, row: DataSource) -> bool:
+        return (
+            where.kind in (None, row.kind)
+            and where.enabled in (None, row.enabled)
+            and (where.contains is None or where.contains.casefold() in row.target.casefold())
+        )
+
+    async def last_item_at(self, specs: Sequence[str]) -> dict[str, datetime]:
+        return {spec: self.item_at[spec] for spec in specs if spec in self.item_at}
+
+    async def add(self, source: Source, every_minutes: int, route: str | None = None) -> DataSource:
         existing = next(
             (r for r in self.rows.values() if (r.kind, r.target) == (source.kind, source.target)),
             None,
         )
         row = existing or DataSource(id=next(self._ids), kind=source.kind, target=source.target)
         row.every_minutes, row.enabled = every_minutes, True
+        row.route = route or row.route
         self.rows[row.id] = row
         return row
 

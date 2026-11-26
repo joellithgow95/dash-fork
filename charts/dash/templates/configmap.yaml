@@ -10,6 +10,7 @@ data:
   {{- end }}
   AGENT_MODEL: {{ .Values.agent.model | quote }}
   AGENT_BASE_URL: {{ .Values.agent.baseUrl | quote }}
+  AGENT_MODELS: {{ dict "choices" .Values.agent.models | toJson | quote }}
   AGENT_THINKING: {{ .Values.agent.thinking | quote }}
   AGENT_REQUEST_LIMIT: {{ .Values.agent.requestLimit | quote }}
   AGENT_TOOL_CALL_LIMIT: {{ .Values.agent.toolCallLimit | quote }}
@@ -21,6 +22,11 @@ data:
   {{- end }}
   AGENT_MCP_SERVERS: {{ $servers | toJson | quote }}
   AGENT_WEB_SEARCH: {{ ternary "on" "off" .Values.agent.webSearch | quote }}
+  {{- $sources := .Values.scrape.sources }}
+  {{- if .Values.upstream.feed.enabled }}
+  {{- $sources = append $sources (printf "atom:%s" .Values.upstream.feed.url) }}
+  {{- end }}
+  SCRAPE_SOURCES: {{ ternary (join " " $sources) "" .Values.scrape.enabled | quote }}
   WORKSPACE_PROFILES: {{ .Values.sandbox.profiles | toJson | quote }}
   {{- if .Values.sandbox.deploy }}
   SANDBOX_HOST: dash-sandbox

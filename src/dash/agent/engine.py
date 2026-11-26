@@ -32,6 +32,7 @@ from pydantic_ai.providers.litellm import LiteLLMProvider
 from pydantic_ai.toolsets import AbstractToolset
 from pydantic_ai.usage import RunUsage
 
+from dash.agent.classifier import Audit, ToolClassifier
 from dash.agent.deps import TurnDeps
 from dash.agent.events import Delta, tool_label
 from dash.agent.mcp import ServerTools
@@ -64,6 +65,7 @@ class WaitingCall:
     tool_call_id: str
     tool: str
     args: dict[str, Any]
+    audit: Audit | None
     label: str
 
 
@@ -89,12 +91,14 @@ def build_agent(
     *,
     toolsets: Sequence[AbstractToolset[TurnDeps]] = (),
     policy: ToolPolicy | None = None,
+    classifier: ToolClassifier | None = None,
     web_search: bool = False,
     thinking: Thinking | None = None,
 ) -> Agent[TurnDeps, Output]:
     """Return the agent for the given model, tools and thinking level.
 
-    The policy hides `never` tools and makes `ask` tools wait for approval. Web search uses
+    The policy hides `never` tools and makes calls wait for approval as the turn's mode says,
+    asking the classifier in auto mode. Web search uses
     the model's own search where it has one, and DuckDuckGo otherwise.
     """
     policy = policy or ToolPolicy()
@@ -107,7 +111,7 @@ def build_agent(
         deps_type=TurnDeps,
         output_type=[str, DeferredToolRequests],
         instructions=INSTRUCTIONS,
-        toolsets=[policy.offered(t) for t in toolsets],
+        toolsets=[policy.offered(t, classifier) for t in toolsets],
         capabilities=capabilities,
         model_settings=settings,
     )
@@ -156,8 +160,10 @@ class Engine:
         *,
         servers: Sequence[ServerTools] = (),
         policy: ToolPolicy | None = None,
+        classifier: ToolClassifier | None = None,
     ) -> None:
         self.agent = agent
+        self.classifier = classifier
         self.limits = limits
         self.servers = list(servers)
         self.policy = policy or ToolPolicy()
@@ -167,7 +173,7 @@ class Engine:
         toolsets: list[AbstractToolset[TurnDeps]] = []
         for server in self.servers:
             if await server.reachable():
-                toolsets.append(self.policy.offered(server.toolset))
+                toolsets.append(self.policy.offered(server.toolset, self.classifier))
             else:
                 message = f"The {server.name} tools are unavailable: the server did not answer."
                 await on_delta(Delta("status", data={"message": message}))
@@ -183,11 +189,12 @@ class Engine:
         on_delta: OnDelta,
         cancel: CancellationToken,
         answers: DeferredToolResults | None = None,
+        model: Model | str | None = None,
     ) -> Turn:
         """Run one turn, stream it to `on_delta`, and return how it ended.
 
         `answers` carries a person's decisions on the calls the conversation waits on. A turn
-        with no new prompt only continues those calls.
+        with no new prompt only continues those calls. `model` replaces the agent's own.
         """
         parts = StreamedParts()
         result: Conversation | None = None
@@ -203,12 +210,14 @@ class Engine:
                 usage_limits=self.limits,
                 cancellation_token=cancel,
                 toolsets=toolsets,
+                model=model,
             ) as events:
                 async for event in events:
                     if isinstance(event, AgentRunResultEvent):
                         result = event.result.conversation
                         if isinstance(event.result.output, DeferredToolRequests):
-                            waiting = [_waiting(call) for call in event.result.output.approvals]
+                            output = event.result.output
+                            waiting = [_waiting(call, output) for call in output.approvals]
                         continue
                     for delta in _deltas(event, parts):
                         await on_delta(delta)
@@ -224,11 +233,13 @@ class Engine:
         return Turn(result, waiting=waiting)
 
 
-def _waiting(call: ToolCallPart) -> WaitingCall:
-    """Return the given tool call as one waiting for approval."""
+def _waiting(call: ToolCallPart, requests: DeferredToolRequests) -> WaitingCall:
+    """Return the given tool call as one waiting for approval, with the audit that came with it."""
     args = call.args_as_dict()
     label = tool_label(args) or call.tool_name
-    return WaitingCall(call.tool_call_id, call.tool_name, args, label)
+    reason = requests.metadata.get(call.tool_call_id)
+    audit = Audit.model_validate(reason) if reason else None
+    return WaitingCall(call.tool_call_id, call.tool_name, args, audit, label)
 
 
 def _deltas(event: AgentStreamEvent, parts: StreamedParts) -> list[Delta]:

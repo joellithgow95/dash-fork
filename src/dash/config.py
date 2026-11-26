@@ -2,6 +2,8 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
+from dash.sources.common import Source
+
 DEFAULT_TURN_TIMEOUT_SECONDS = 1800
 Thinking = Literal["minimal", "low", "medium", "high", "xhigh"]
 THINKING: tuple[Thinking, ...] = ("minimal", "low", "medium", "high", "xhigh")
@@ -25,15 +27,26 @@ def _thinking(value: str) -> Thinking | None:
     return level
 
 
+def _sources(value: str) -> tuple[Source, ...]:
+    """Return the sources named in a whitespace-separated list, as `dash scrape` reads it."""
+    try:
+        return tuple(Source.parse(spec) for spec in value.split())
+    except ValueError as ex:
+        raise RuntimeError(f"SCRAPE_SOURCES is not valid: {ex}") from ex
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str
     public_url: str
     redis_url: str
     agent_model: str
+    agent_models: str
     agent_base_url: str
     agent_api_key: str
     agent_thinking: Thinking | None
+    agent_allow_skip: bool
+    agent_auto_timeout: float
     agent_request_limit: int
     agent_tool_call_limit: int
     agent_tool_policy: str
@@ -53,6 +66,7 @@ class Settings:
     memory_top_k: int
     turn_timeout_seconds: float
     webhook_secret: str
+    scrape_sources: tuple[Source, ...]
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -61,9 +75,12 @@ class Settings:
             public_url=_env("PUBLIC_URL", "").rstrip("/"),
             redis_url=_env("REDIS_URL", "redis://localhost:6379/0"),
             agent_model=_env("AGENT_MODEL", "bedrock:global.anthropic.claude-opus-5-5"),
+            agent_models=_env("AGENT_MODELS", ""),
             agent_base_url=_env("AGENT_BASE_URL", "").rstrip("/"),
             agent_api_key=_env("AGENT_API_KEY", ""),
             agent_thinking=_thinking(_env("AGENT_THINKING", "")),
+            agent_allow_skip=_env("AGENT_ALLOW_SKIP", "on") != "off",
+            agent_auto_timeout=float(_env("AGENT_AUTO_TIMEOUT_SECONDS", "10")),
             agent_request_limit=int(_env("AGENT_REQUEST_LIMIT", "60")),
             agent_tool_call_limit=int(_env("AGENT_TOOL_CALL_LIMIT", "100")),
             agent_tool_policy=_env("AGENT_TOOL_POLICY", ""),
@@ -75,7 +92,6 @@ class Settings:
             sandbox_key_path=_env("SANDBOX_KEY_PATH", "/run/secrets/sandbox/id_ed25519"),
             workspace_profiles=_env("WORKSPACE_PROFILES", ""),
             nango_url=_env("NANGO_URL", "http://localhost:3003").rstrip("/"),
-            # Browser-facing addresses. Empty means "same as NANGO_URL".
             nango_public_url=_env("NANGO_PUBLIC_URL", "").rstrip("/"),
             nango_connect_url=_env("NANGO_CONNECT_URL", "").rstrip("/"),
             nango_secret_key=_env("NANGO_SECRET_KEY", ""),
@@ -86,4 +102,5 @@ class Settings:
                 _env("JOB_TIMEOUT_SECONDS", str(DEFAULT_TURN_TIMEOUT_SECONDS))
             ),
             webhook_secret=_env("WEBHOOK_SECRET", ""),
+            scrape_sources=_sources(_env("SCRAPE_SOURCES", "")),
         )
