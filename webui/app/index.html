@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <title>dash</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='2%20-6%20116%20112'%3E%3Cpath%20d='M38%2050L16%2032Q24%2050%2016%2068Z'%20fill='%23ff7a3c'%20stroke='%23ff7a3c'%20stroke-width='8'%20stroke-linejoin='round'/%3E%3Cpath%20d='M50%2025Q58%206%2070%2022Z'%20fill='%23ff7a3c'%20stroke='%23ff7a3c'%20stroke-width='5'%20stroke-linejoin='round'/%3E%3Cpath%20d='M32%2050C32%2022%2062%2014%2084%2030C96%2038%20106%2046%20108%2050C106%2054%2096%2062%2084%2070C62%2086%2032%2078%2032%2050Z'%20fill='%23ff7a3c'/%3E%3Crect%20x='71'%20y='37'%20width='9'%20height='18'%20rx='4.5'%20fill='%2315110f'/%3E%3Crect%20x='86'%20y='37'%20width='9'%20height='18'%20rx='4.5'%20fill='%2315110f'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap">
+  <style>
+    :root {
+      --color-bg: #ffffff;
+      --color-surface: #f2f2f2;
+      --color-surface-strong: #e5e5e5;
+      --color-rail: #fafafa;
+      --color-scrim: rgba(0, 0, 0, 0.28);
+      --color-text: #000000;
+      --color-text-muted: #6b6b6b;
+      --color-line: rgba(0, 0, 0, 0.12);
+      --color-accent: #1f5eff;
+      --color-accent-text: #ffffff;
+      --color-accent-soft: color-mix(in srgb, var(--color-accent) 11%, transparent);
+      --color-danger: #d92d20;
+      --color-danger-soft: rgba(217, 45, 32, 0.08);
+      --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --text-sm: 12.5px;
+      --text-md: 14.5px;
+      --text-lg: 15.5px;
+      --text-xl: 30px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-5: 24px;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-pill: 999px;
+      --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+      color-scheme: light dark;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --color-bg: #000000;
+        --color-surface: #161616;
+        --color-surface-strong: #262626;
+        --color-rail: #0a0a0a;
+        --color-scrim: rgba(0, 0, 0, 0.6);
+        --color-text: #ffffff;
+        --color-text-muted: #8e8e8e;
+        --color-line: rgba(255, 255, 255, 0.15);
+        --color-accent: #3a77ff;
+        --color-danger: #ff5a4f;
+        --color-danger-soft: rgba(255, 90, 79, 0.12);
+      }
+    }
+    :root[data-theme="dark"] {
+      --color-bg: #000000;
+      --color-surface: #161616;
+      --color-surface-strong: #262626;
+      --color-rail: #0a0a0a;
+      --color-scrim: rgba(0, 0, 0, 0.6);
+      --color-text: #ffffff;
+      --color-text-muted: #8e8e8e;
+      --color-line: rgba(255, 255, 255, 0.15);
+      --color-accent: #3a77ff;
+      --color-danger: #ff5a4f;
+      --color-danger-soft: rgba(255, 90, 79, 0.12);
+    }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      height: 100dvh;
+      overflow: hidden;
+      overscroll-behavior: none;
+      background: var(--color-bg);
+      color: var(--color-text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -webkit-text-size-adjust: 100%;
+    }
+  </style>
+</head>
+<body>
+  <dash-app></dash-app>
+  <noscript>dash needs JavaScript.</noscript>
+  <script type="module" src="/static/app/main.js"></script>
+</body>
+</html>

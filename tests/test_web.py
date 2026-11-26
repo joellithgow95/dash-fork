@@ -1,4 +1,5 @@
 import uuid
+from pathlib import Path
 from typing import cast
 
 import fakeredis
@@ -18,6 +19,17 @@ def store() -> FakeStore:
     return FakeStore()
 
 
+PAGE = "<!doctype html><title>dash</title>"
+
+
+@pytest.fixture
+def index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    page = tmp_path / "index.html"
+    page.write_text(PAGE)
+    monkeypatch.setattr("dash.web.INDEX", page)
+    return page
+
+
 @pytest.fixture
 def client(store: FakeStore) -> TestClient:
     app = create_app(
@@ -29,17 +41,56 @@ def client(store: FakeStore) -> TestClient:
     return TestClient(app)
 
 
-def test_index_and_health(client: TestClient) -> None:
-    assert 'src="/static/app.js"' in client.get("/").text
+def test_health(client: TestClient) -> None:
     assert client.get("/healthz").json() == {"status": "ok"}
-    assert client.get("/static/app.js").status_code == 200
 
 
+@pytest.mark.usefixtures("index")
 @pytest.mark.parametrize(
-    "path", ["/memories", "/apps", "/data", "/live", "/inbox", f"/c/{uuid.uuid4()}"]
+    "path",
+    [
+        "/",
+        "/memories",
+        "/memories/12",
+        "/apps",
+        "/data",
+        "/live",
+        "/inbox",
+        "/timeline",
+        "/sources",
+        "/sources/3",
+        "/threads",
+        "/workflows",
+        "/workflows/1",
+        "/routines",
+        "/routines/2",
+        "/rules",
+        "/rules/7",
+        "/wiki",
+        "/wiki/people",
+        "/artifacts",
+        "/artifacts/plan-1234",
+        "/files",
+        "/files/artifacts",
+        f"/c/{uuid.uuid4()}",
+    ],
 )
 def test_client_routes_serve_the_index(client: TestClient, path: str) -> None:
-    assert 'src="/static/app.js"' in client.get(path).text
+    response = client.get(path)
+
+    assert response.text == PAGE
+    assert response.headers["cache-control"] == "no-cache"
+
+
+def test_a_missing_build_says_how_to_make_it(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("dash.web.INDEX", tmp_path / "missing.html")
+
+    response = client.get("/")
+
+    assert response.status_code == 503
+    assert "npm run build" in response.text
 
 
 def test_send_message_enqueues_job(client: TestClient, store: FakeStore) -> None:

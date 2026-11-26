@@ -33,6 +33,8 @@ from dash.wiki import PAGE_NAME, page_title
 STATIC = Path(__file__).parent / "static"
 DEFAULT_CONVERSATIONS = 50
 MAX_CONVERSATIONS = 200
+INDEX = STATIC / "app" / "index.html"
+NO_CACHE = {"cache-control": "no-cache"}
 NO_FACTS = Facts()
 
 
@@ -164,7 +166,9 @@ def create_app(
     @app.get("/files")
     @app.get("/files/{hub}")
     async def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html")
+        if not INDEX.exists():
+            raise HTTPException(503, "The web app is not built. Run npm run build in webui/app.")
+        return FileResponse(INDEX, headers=NO_CACHE)
 
     async def described(rows: Sequence[Conversation]) -> list[dict[str, Any]]:
         facts = await store.thread_facts([row.id for row in rows])
@@ -452,7 +456,7 @@ def create_app(
     for router in routers:
         app.include_router(router)
 
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
     return app
 
 

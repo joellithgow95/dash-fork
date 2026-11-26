@@ -221,5 +221,6 @@ __marimo__/
 .local/
 charts/dash/values-local.yaml
 
-# Built by webui/vendor (npm run build), copied in by the Dockerfiles
+# Built by webui/vendor and webui/app (npm run build), copied in by the Dockerfiles
 src/dash/static/vendor/
+src/dash/static/app/

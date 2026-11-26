@@ -15,6 +15,16 @@ COPY webui/loopy/src ./src
 RUN npm run build
 
 
+# Stage 1b: bundle the web app (webui/app, Lit and TypeScript) with esbuild. Only dist/ leaves it.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS webapp
+WORKDIR /webapp
+COPY webui/app/package.json webui/app/package-lock.json ./
+RUN npm ci
+COPY webui/app/tsconfig.json webui/app/build.js webui/app/index.html ./
+COPY webui/app/src ./src
+RUN npm run check && npm test && npm run build
+
+
 # Third-party browser modules (webui/vendor): npm ci, then copy the prebuilt ESM files to dist/.
 FROM --platform=$BUILDPLATFORM node:24-alpine AS vendor
 WORKDIR /vendor
@@ -47,6 +57,7 @@ COPY src ./src
 # `dash serve` serves src/dash/static at /static, so the widget is at /static/loopy/loopy.js.
 COPY --from=loopy /loopy/dist/ ./src/dash/static/loopy/
 COPY --from=vendor /vendor/dist/ ./src/dash/static/vendor/
+COPY --from=webapp /webapp/dist/ ./src/dash/static/app/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
