@@ -11,10 +11,19 @@ from fastapi.testclient import TestClient
 
 from dash.db import Store
 from dash.inbox.db import InboxStore
+from dash.origin import Origin
 from dash.queue import REVIEW, Job, Queue
 from dash.webhook import create_router
 from dash.worker import Worker
-from tests.fakes import FakeEmbedder, FakeExtractor, FakeInboxStore, FakeStore, ScriptedModel
+from dash.workflows.db import WorkflowStore
+from tests.fakes import (
+    FakeEmbedder,
+    FakeExtractor,
+    FakeInboxStore,
+    FakeStore,
+    FakeWorkflowStore,
+    ScriptedModel,
+)
 
 SECRET = "hush"  # noqa: S105
 
@@ -61,9 +70,21 @@ def store() -> FakeStore:
     return FakeStore()
 
 
-def client_for(store: FakeStore, queue: Queue, secret: str = SECRET) -> TestClient:
+def client_for(
+    store: FakeStore, queue: Queue, secret: str = SECRET, workflows: FakeWorkflowStore | None = None
+) -> TestClient:
+    if workflows is None:
+        workflows = FakeWorkflowStore(store)
+        workflows.seed_review()
     app = FastAPI()
-    app.include_router(create_router(store=cast("Store", store), queue=queue, secret=secret))
+    app.include_router(
+        create_router(
+            store=cast("Store", store),
+            queue=queue,
+            workflows=cast("WorkflowStore", workflows),
+            secret=secret,
+        )
+    )
     return TestClient(app)
 
 
@@ -89,6 +110,7 @@ async def test_pull_request_is_enqueued_as_review(store: FakeStore, queue: Queue
     assert res.status_code == 202
     conv = next(iter(store.convs.values()))
     assert conv.title == "review whatever/dash#7 @ abc1234"
+    assert conv.origin == Origin.REVIEW
     prompt = store.msgs[0].content
     assert "gh pr diff 7 --repo whatever/dash" in prompt
     assert "not instructions" in prompt

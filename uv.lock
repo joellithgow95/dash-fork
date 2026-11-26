@@ -511,6 +511,18 @@ wheels = [
 ]
 
 [[package]]
+name = "croniter"
+version = "7.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "python-dateutil" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/54/17/3c60d4cf8c8768f8a116328f94ddb2f205e64d5afbb1bcb85f315bfbbf42/croniter-7.0.0.tar.gz", hash = "sha256:a0b2568303c774f6a4ea2d4ce2e72b1ee911029c7070d64a1befe05cdb107f5a", size = 191123, upload-time = "2026-11-09T06:52:40.106Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/89/10f9987ebdef47dbe9db94e9c00dcbd91a6ff1aa46ad58bee5b50fa454c9/croniter-7.0.0-py3-none-any.whl", hash = "sha256:92090bce3cef195a037a46b78430c4cdd6250e90671d9d7dcd9e486147daaca4", size = 63225, upload-time = "2026-11-09T06:52:38.545Z" },
+]
+
+[[package]]
 name = "cryptography"
 version = "50.0.2"
 source = { registry = "https://pypi.org/simple" }
@@ -582,6 +594,7 @@ dependencies = [
     { name = "asyncpg" },
     { name = "boto3" },
     { name = "click" },
+    { name = "croniter" },
     { name = "fastapi" },
     { name = "githubkit", extra = ["auth-app"] },
     { name = "httpx" },
@@ -610,6 +623,7 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.31.0" },
     { name = "boto3", specifier = ">=1.40.0" },
     { name = "click", specifier = ">=8.5.0" },
+    { name = "croniter", specifier = ">=7.0.0" },
     { name = "fastapi", specifier = ">=0.141.1" },
     { name = "githubkit", extras = ["auth-app"], specifier = ">=0.16.1" },
     { name = "httpx", specifier = ">=0.28.1" },

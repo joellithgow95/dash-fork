@@ -2,7 +2,9 @@ import os
 from dataclasses import dataclass
 from typing import Literal
 
+from dash.routines.schedule import parse_zone
 from dash.sources.common import Source
+from dash.threads import DEFAULT_IDLE_DAYS
 
 DEFAULT_TURN_TIMEOUT_SECONDS = 1800
 DEFAULT_FILES_MAX_BYTES = 10_000_000
@@ -71,7 +73,13 @@ class Settings:
     memory_top_k: int
     turn_timeout_seconds: float
     webhook_secret: str
+    dream_schedule: str
+    routine_agent_floor_minutes: int
+    routine_agent_max: int
+    routine_timezone: str
+    scrape_schedule: str
     scrape_sources: tuple[Source, ...]
+    thread_idle_days: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -111,5 +119,11 @@ class Settings:
                 _env("JOB_TIMEOUT_SECONDS", str(DEFAULT_TURN_TIMEOUT_SECONDS))
             ),
             webhook_secret=_env("WEBHOOK_SECRET", ""),
+            dream_schedule=_env("DREAM_SCHEDULE", ""),
+            routine_agent_floor_minutes=int(_env("ROUTINE_AGENT_FLOOR_MINUTES", "15")),
+            routine_agent_max=int(_env("ROUTINE_AGENT_MAX", "20")),
+            routine_timezone=parse_zone(_env("ROUTINE_TIMEZONE", "UTC")).key,
+            scrape_schedule=_env("SCRAPE_SCHEDULE", ""),
             scrape_sources=_sources(_env("SCRAPE_SOURCES", "")),
+            thread_idle_days=int(_env("THREAD_IDLE_DAYS", str(DEFAULT_IDLE_DAYS))),
         )

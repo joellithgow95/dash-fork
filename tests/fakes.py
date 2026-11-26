@@ -23,8 +23,12 @@ from dash.db import (
     InboxItem,
     Memory,
     Message,
+    Routine,
+    ThreadTask,
     TimelineEntry,
     ToolRule,
+    Trigger,
+    Workflow,
     WorkspaceMount,
 )
 from dash.github.api import Installation, NewApp
@@ -32,9 +36,15 @@ from dash.github.db import APP, INSTALLATION, PROVIDER
 from dash.inbox import APPROVAL, DENY, DISMISSED, EXPIRED, MESSAGE, OPEN, RESOLVED, SUPERSEDED
 from dash.modes import DEFAULT_MODE, Mode
 from dash.origin import Origin
+from dash.queue import RoutineFire
 from dash.router import Action, Decision
+from dash.routines import RUN_STALE
+from dash.routines.schedule import following_run, parse_zone
 from dash.sources.common import Source
 from dash.sources.db import SourceFilter
+from dash.threads import CLOSED, MAX_TASKS, Facts, ResolvedBy, Status, TaskStatus
+from dash.threads.db import TaskLimitError
+from dash.workflows import PR_REVIEW, REVIEW_INSTRUCTIONS, REVIEW_NAME, Owner, TriggerKind
 
 models.ALLOW_MODEL_REQUESTS = False
 
@@ -54,6 +64,8 @@ class FakeStore:
         self.routes: dict[str, Action] = {}
         self.histories: dict[uuid.UUID, dict[str, Any]] = {}
         self.mounts: list[WorkspaceMount] = []
+        self.needing: set[uuid.UUID] = set()
+        self.tasks = FakeTaskStore()
         self._ids = itertools.count(1)
 
     async def conversations(
@@ -62,12 +74,14 @@ class FakeStore:
         *,
         origins: Sequence[Origin] = (),
         query: str | None = None,
+        status: Status | None = None,
     ) -> list[Conversation]:
         return [
             c
             for c in self.convs.values()
             if (not origins or c.origin in origins)
             and (query is None or query.lower() in c.title.lower())
+            and (status is None or c.status == status)
         ][:limit]
 
     async def create_conversation(
@@ -78,6 +92,8 @@ class FakeStore:
         mode: Mode = DEFAULT_MODE,
         model: str | None = None,
         origin: Origin = Origin.CHAT,
+        workflow_id: int | None = None,
+        routine_id: int | None = None,
     ) -> Conversation:
         c = Conversation(
             id=conversation_id or uuid.uuid4(),
@@ -85,10 +101,55 @@ class FakeStore:
             mode=mode.value,
             model=model,
             origin=origin.value,
+            workflow_id=workflow_id,
+            routine_id=routine_id,
+            status=Status.OPEN.value,
         )
         c.created_at = c.updated_at = datetime.now(UTC)
         self.convs[c.id] = c
         return c
+
+    async def resolve_conversation(
+        self, conversation_id: uuid.UUID, by: ResolvedBy, note: str = ""
+    ) -> Conversation | None:
+        c = self.convs.get(conversation_id)
+        if c is None or c.status != Status.OPEN:
+            return None
+        c.status, c.resolved_at = Status.RESOLVED.value, datetime.now(UTC)
+        c.resolved_by, c.resolved_note = by.value, note or None
+        return c
+
+    async def reopen_conversation(self, conversation_id: uuid.UUID) -> Conversation | None:
+        c = self.convs.get(conversation_id)
+        if c is not None:
+            c.status, c.resolved_at, c.resolved_by, c.resolved_note = "open", None, None, None
+        return c
+
+    async def mark_conversation_read(self, conversation_id: uuid.UUID) -> bool:
+        c = self.convs.get(conversation_id)
+        if c is not None:
+            c.read_at = datetime.now(UTC)
+        return c is not None
+
+    async def resolve_idle_conversations(self, before: datetime) -> int:
+        idle = [
+            c
+            for c in self.convs.values()
+            if c.status == Status.OPEN and c.updated_at < before and c.id not in self.needing
+        ]
+        for c in idle:
+            c.status, c.resolved_at, c.resolved_by = "resolved", datetime.now(UTC), "idle"
+        return len(idle)
+
+    async def thread_facts(self, ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, Facts]:
+        return {
+            i: Facts(
+                closed=sum(TaskStatus(t.status) in CLOSED for t in await self.tasks.tasks(i)),
+                needs=i in self.needing,
+                total=len(await self.tasks.tasks(i)),
+            )
+            for i in ids
+        }
 
     async def set_conversation_mode(
         self, conversation_id: uuid.UUID, mode: Mode
@@ -114,6 +175,7 @@ class FakeStore:
             return False
         self.msgs = [m for m in self.msgs if m.conversation_id != conversation_id]
         self.histories.pop(conversation_id, None)
+        self.mounts = [m for m in self.mounts if m.conversation_id != conversation_id]
         return True
 
     async def existing_conversations(self, ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
@@ -167,6 +229,12 @@ class FakeStore:
             events=list(events),
         )
         self.msgs.append(m)
+        c = self.convs.get(conversation_id)
+        if c is not None and role == "user":
+            c.read_at = datetime.now(UTC)
+            c.status, c.resolved_at, c.resolved_by, c.resolved_note = "open", None, None, None
+        elif c is not None and role == "assistant":
+            c.replied_at = datetime.now(UTC)
         return m
 
     async def turn_history(self, conversation_id: uuid.UUID) -> dict[str, Any] | None:
@@ -231,6 +299,48 @@ class FakeStore:
         before = len(self.mems)
         self.mems = [m for m in self.mems if m.id != memory_id]
         return len(self.mems) < before
+
+
+class FakeTaskStore:
+    """In-memory TaskStore."""
+
+    def __init__(self) -> None:
+        self.rows: list[ThreadTask] = []
+        self._ids = itertools.count(1)
+
+    async def tasks(self, conversation_id: uuid.UUID) -> list[ThreadTask]:
+        return [t for t in self.rows if t.conversation_id == conversation_id]
+
+    async def add(
+        self, conversation_id: uuid.UUID, titles: Sequence[str], *, fixed: bool = False
+    ) -> list[ThreadTask]:
+        start = len(await self.tasks(conversation_id))
+        if start + len(titles) > MAX_TASKS:
+            raise TaskLimitError(f"A thread holds at most {MAX_TASKS} tasks.")
+        rows = [
+            ThreadTask(
+                id=next(self._ids),
+                conversation_id=conversation_id,
+                fixed=fixed,
+                position=start + offset,
+                status=TaskStatus.PENDING.value,
+                title=title,
+            )
+            for offset, title in enumerate(titles)
+        ]
+        self.rows += rows
+        return rows
+
+    async def get(self, conversation_id: uuid.UUID, task_id: int) -> ThreadTask | None:
+        return next((t for t in await self.tasks(conversation_id) if t.id == task_id), None)
+
+    async def set_status(
+        self, conversation_id: uuid.UUID, task_id: int, status: TaskStatus
+    ) -> ThreadTask | None:
+        task = await self.get(conversation_id, task_id)
+        if task is not None:
+            task.status = status.value
+        return task
 
 
 class FakeEmbedder:
@@ -540,6 +650,292 @@ class FakeSourceStore:
 
     async def delete(self, source_id: int) -> bool:
         return self.rows.pop(source_id, None) is not None
+
+
+def make_workflow(**fields: Any) -> Workflow:
+    """Return a workflow row with every column set, as one read back from Postgres would be."""
+    values: dict[str, Any] = {
+        "builtin": None,
+        "created_at": datetime.now(UTC),
+        "instructions": "Do the thing.",
+        "labels": {},
+        "mode": DEFAULT_MODE.value,
+        "model": None,
+        "mounts": [],
+        "name": "Workflow",
+        "owner": Owner.USER.value,
+        "steps": [],
+        "updated_at": datetime.now(UTC),
+        **fields,
+    }
+    return Workflow(**values)
+
+
+ROUTINE_WORKFLOW_FIELDS = {
+    "labels": "labels",
+    "mode": "mode",
+    "name": "name",
+    "prompt": "instructions",
+}
+WORKFLOW_COLUMNS = (
+    "builtin",
+    "instructions",
+    "labels",
+    "mode",
+    "model",
+    "mounts",
+    "name",
+    "owner",
+    "steps",
+)
+
+
+class FakeWorkflowStore:
+    """In-memory WorkflowStore. Schedule triggers are the routines of the linked routine store."""
+
+    def __init__(self, store: FakeStore | None = None) -> None:
+        self.rows: dict[int, Workflow] = {}
+        self.events: dict[int, Trigger] = {}
+        self.store = store
+        self.routines: FakeRoutineStore | None = None
+        self._ids = itertools.count(1)
+        self.trigger_ids = itertools.count(1)
+
+    def seed_review(self) -> tuple[Workflow, Trigger]:
+        """Add the built-in review workflow and its GitHub trigger."""
+        workflow = make_workflow(
+            builtin=PR_REVIEW, instructions=REVIEW_INSTRUCTIONS, name=REVIEW_NAME
+        )
+        workflow.id = next(self._ids)
+        self.rows[workflow.id] = workflow
+        trigger = Trigger(
+            enabled=True,
+            id=next(self.trigger_ids),
+            kind=TriggerKind.GITHUB.value,
+            owner=Owner.USER.value,
+            workflow_id=workflow.id,
+            timezone="UTC",
+        )
+        self.events[trigger.id] = trigger
+        return workflow, trigger
+
+    async def workflows(self) -> list[Workflow]:
+        return sorted(self.rows.values(), key=lambda r: r.id)
+
+    async def get(self, workflow_id: int) -> Workflow | None:
+        return self.rows.get(workflow_id)
+
+    async def builtin(self, name: str) -> Workflow | None:
+        return next((r for r in self.rows.values() if r.builtin == name), None)
+
+    def schedule_triggers(self) -> list[Trigger]:
+        rows: list[Routine] = list(self.routines.rows.values()) if self.routines else []
+        return [
+            Trigger(
+                cron=r.cron,
+                enabled=r.enabled,
+                expires_at=r.expires_at,
+                id=r.id,
+                kind=TriggerKind.SCHEDULE.value,
+                next_run_at=r.next_run_at,
+                owner=r.owner,
+                workflow_id=r.workflow_id,
+                run_at=r.run_at,
+                timezone=r.timezone,
+            )
+            for r in rows
+        ]
+
+    async def triggers(self, workflow_id: int | None = None) -> list[Trigger]:
+        found = [*self.schedule_triggers(), *self.events.values()]
+        return sorted(
+            (t for t in found if workflow_id in (None, t.workflow_id)), key=lambda t: t.id
+        )
+
+    async def trigger(self, workflow_id: int, kind: TriggerKind) -> Trigger | None:
+        return next((t for t in await self.triggers(workflow_id) if t.kind == kind), None)
+
+    async def last_runs(self) -> dict[int, datetime]:
+        last: dict[int, datetime] = {}
+        for c in self.store.convs.values() if self.store else ():
+            if c.workflow_id is not None:
+                last[c.workflow_id] = max(c.created_at, last.get(c.workflow_id, c.created_at))
+        return last
+
+    async def add(self, row: Workflow) -> Workflow:
+        added = make_workflow(**{c: getattr(row, c) for c in WORKFLOW_COLUMNS if c in row.__dict__})
+        added.id = next(self._ids)
+        self.rows[added.id] = added
+        return added
+
+    async def update(self, workflow_id: int, **changes: Any) -> Workflow | None:
+        row = self.rows.get(workflow_id)
+        for key, value in changes.items() if row else ():
+            setattr(row, key, value)
+        if row is not None and self.routines is not None:
+            self.routines.sync(row)
+        return row
+
+    async def delete(self, workflow_id: int) -> None:
+        self.rows.pop(workflow_id, None)
+        self.events = {k: t for k, t in self.events.items() if t.workflow_id != workflow_id}
+        if self.routines is not None:
+            for routine_id in [
+                k for k, r in self.routines.rows.items() if r.workflow_id == workflow_id
+            ]:
+                await self.routines.delete(routine_id)
+        for c in self.store.convs.values() if self.store else ():
+            if c.workflow_id == workflow_id:
+                c.workflow_id = None
+
+    async def set_trigger_enabled(self, trigger_id: int, enabled: bool) -> Trigger | None:
+        trigger = self.events.get(trigger_id)
+        if trigger is not None:
+            trigger.enabled = enabled
+        return trigger
+
+
+class FakeRoutineStore:
+    """In-memory RoutineStore linked to FakeWorkflowStore."""
+
+    def __init__(
+        self,
+        store: FakeStore | None = None,
+        inbox: FakeInboxStore | None = None,
+        workflows: FakeWorkflowStore | None = None,
+    ) -> None:
+        self.rows: dict[int, Routine] = {}
+        self.timeline_at: dict[str, datetime] = {}
+        self.store = store
+        self.inbox = inbox
+        self.workflows = workflows or FakeWorkflowStore(store)
+        self.workflows.routines = self
+        self.owned: set[int] = set()
+
+    def sync(self, workflow: Workflow) -> None:
+        for row in self.rows.values():
+            if row.workflow_id == workflow.id:
+                for field, column in ROUTINE_WORKFLOW_FIELDS.items():
+                    setattr(row, field, getattr(workflow, column))
+
+    async def workflow_exists(self, workflow_id: int) -> bool:
+        return workflow_id in self.workflows.rows
+
+    async def routines(self) -> list[Routine]:
+        return list(self.rows.values())
+
+    async def page(self, after_id: int, limit: int, enabled: bool | None = None) -> list[Routine]:
+        rows = [r for r in self.rows.values() if r.id > after_id and enabled in (None, r.enabled)]
+        return sorted(rows, key=lambda r: r.id)[:limit]
+
+    async def count(self, enabled: bool | None = None) -> int:
+        return sum(enabled in (None, r.enabled) for r in self.rows.values())
+
+    async def count_agent_enabled(self) -> int:
+        return sum(r.owner == "agent" and r.enabled for r in self.rows.values())
+
+    async def get(self, routine_id: int) -> Routine | None:
+        return self.rows.get(routine_id)
+
+    async def add(self, row: Routine) -> Routine:
+        row.id = next(self.workflows.trigger_ids)
+        row.created_at = datetime.now(UTC)
+        row.last_run_at = None
+        row.run_job_id = None
+        row.run_started_at = None
+        if row.workflow_id is None:
+            workflow = await self.workflows.add(
+                make_workflow(
+                    instructions=row.prompt,
+                    labels=row.labels,
+                    mode=row.mode,
+                    name=row.name,
+                    owner=row.owner,
+                )
+            )
+            row.workflow_id = workflow.id
+            self.owned.add(row.id)
+        else:
+            workflow = self.workflows.rows[row.workflow_id]
+            for field, column in ROUTINE_WORKFLOW_FIELDS.items():
+                setattr(row, field, getattr(workflow, column))
+        self.rows[row.id] = row
+        return row
+
+    async def update(self, routine_id: int, **changes: Any) -> Routine | None:
+        row = self.rows.get(routine_id)
+        if row is None:
+            return None
+        for key, value in changes.items():
+            setattr(row, key, value)
+        workflow_changes = {
+            column: changes[field]
+            for field, column in ROUTINE_WORKFLOW_FIELDS.items()
+            if field in changes
+        }
+        if workflow_changes and row.workflow_id is not None:
+            await self.workflows.update(row.workflow_id, **workflow_changes)
+        return row
+
+    async def delete(self, routine_id: int) -> bool:
+        row = self.rows.pop(routine_id, None)
+        if row is None:
+            return False
+        if self.store is not None:
+            for conversation in self.store.convs.values():
+                if conversation.routine_id == routine_id:
+                    conversation.routine_id = None
+        others = any(r.workflow_id == row.workflow_id for r in self.rows.values()) or any(
+            t.workflow_id == row.workflow_id for t in self.workflows.events.values()
+        )
+        if routine_id in self.owned and not others and row.workflow_id in self.workflows.rows:
+            await self.workflows.delete(row.workflow_id)
+        return True
+
+    async def claim_due(self, now: datetime) -> list[RoutineFire]:
+        fires: list[RoutineFire] = []
+        for row in list(self.rows.values()):
+            if (
+                row.enabled
+                and row.next_run_at is not None
+                and row.next_run_at <= now
+                and (row.expires_at is None or row.expires_at > now)
+            ):
+                fires.append(RoutineFire(due_at=row.next_run_at, routine_id=row.id))
+                row.next_run_at = following_run(row.cron, parse_zone(row.timezone), now)
+                row.enabled = row.next_run_at is not None
+        return fires
+
+    def waiting(self, routine_id: int) -> bool:
+        if self.store is None or self.inbox is None:
+            return False
+        conversations = {c.id for c in self.store.convs.values() if c.routine_id == routine_id}
+        return any(
+            i.kind == APPROVAL and i.status == OPEN and i.conversation_id in conversations
+            for i in self.inbox.rows
+        )
+
+    async def is_running(self, routine_id: int, now: datetime) -> bool:
+        row = self.rows[routine_id]
+        marked = row.run_job_id is not None and (
+            row.run_started_at is not None and row.run_started_at >= now - RUN_STALE
+        )
+        return marked or self.waiting(routine_id)
+
+    async def begin_run(self, routine_id: int, job_id: str, now: datetime) -> bool:
+        row = self.rows[routine_id]
+        if row.run_job_id != job_id and await self.is_running(routine_id, now):
+            return False
+        row.run_job_id, row.run_started_at, row.last_run_at = job_id, now, now
+        return True
+
+    async def end_run(self, routine_id: int, job_id: str) -> None:
+        row = self.rows[routine_id]
+        if row.run_job_id == job_id:
+            row.run_job_id, row.run_started_at = None, None
+
+    async def last_job_at(self, kind: str) -> datetime | None:
+        return self.timeline_at.get(kind)
 
 
 class FakeArtifactStore:

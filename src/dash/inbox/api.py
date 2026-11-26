@@ -3,6 +3,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
+from dash.agent.policy import UNSAVEABLE_TOOLS
 from dash.db import InboxItem
 from dash.inbox import ALLOW_ALWAYS, APPROVAL, OPEN, RESOLVED
 from dash.inbox.db import InboxStore
@@ -77,7 +78,7 @@ def create_router(*, store: InboxStore, queue: Queue) -> APIRouter:
         item = await store.resolve(item_id, body.decision)
         if item is None:
             return await already_resolved(await store.item(item_id), response)
-        if body.decision == ALLOW_ALWAYS:
+        if body.decision == ALLOW_ALWAYS and item.data["tool"] not in UNSAVEABLE_TOOLS:
             await store.add_rule(str(item.data["tool"]))
         if await store.open_in_turn(item.job_id) or item.conversation_id is None:
             return {}

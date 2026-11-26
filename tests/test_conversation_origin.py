@@ -17,6 +17,16 @@ from tests.fakes import FakeEmbedder, FakeStore
 
 DATABASE_URL = os.environ.get("DASH_TEST_DATABASE_URL", "")
 
+IDLE_THREAD = {
+    "job_id": None,
+    "resolved_at": None,
+    "resolved_by": None,
+    "resolved_note": None,
+    "state": "idle",
+    "status": "open",
+    "tasks": {"done": 0, "total": 0},
+}
+
 needs_database = pytest.mark.skipif(
     not DATABASE_URL, reason="set DASH_TEST_DATABASE_URL to a throwaway Postgres with pgvector"
 )
@@ -68,6 +78,7 @@ def test_create_returns_a_chat_origin(client: TestClient) -> None:
         "mode": "fast_forward",
         "model": None,
         "origin": "chat",
+        **IDLE_THREAD,
     }
 
 
@@ -83,8 +94,11 @@ def test_list_and_get_items_keep_their_fields_and_gain_origin(
         "mode": "fast_forward",
         "model": None,
         "origin": "dream",
+        "workflow_id": None,
+        "routine_id": None,
         "title": "Dream x",
         "updated_at": created.updated_at.isoformat(),
+        **IDLE_THREAD,
     }
     assert client.get(f"/api/conversations/{created.id}").json() == item
 

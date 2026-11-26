@@ -29,9 +29,8 @@ EVENTS_TTL_SECONDS = 3600
 CLAIM_IDLE_MS = 2 * 60 * 1000
 # Live workers poll every 5 s, so a consumer idle this long is gone.
 LIVE_WORKER_IDLE_MS = 60 * 1000
-# A consumer idle this long with nothing pending is a dead pod's leftover.
 STALE_CONSUMER_IDLE_MS = 60 * 60 * 1000
-# Must stay above the longest XREAD block below.
+UNFINISHED_SCAN = 200
 SOCKET_TIMEOUT_SECONDS = 30
 # How long `dash scrape` remembers an item it already enqueued.
 SEEN_TTL_SECONDS = 30 * 24 * 3600
@@ -41,7 +40,10 @@ UPDATE = "update"
 REVIEW = "review"
 RESUME = "resume"
 DREAM = "dream"
+WORKFLOW = "workflow"
+ROUTINE = "routine"
 ARTIFACT_WRITE = "artifact_write"
+ROUTINE_NAMESPACE = uuid.UUID("5f0c2f4e-6a0b-4d0e-9a5e-0d4d6f1c7a11")
 DREAM_QUEUED = "dash:dream:queued"
 DREAM_LAST = "dash:dream:last"
 DREAM_QUEUED_SECONDS = 3600
@@ -70,6 +72,34 @@ class Keyed(Protocol):
 def seen_key(item: Keyed) -> str:
     digest = hashlib.sha256(f"{item.source}\0{item.key}".encode()).hexdigest()
     return f"dash:seen:{digest}"
+
+
+@dataclass(frozen=True)
+class RoutineFire:
+    """One scheduled start of a routine. The same routine and time always give the same ids."""
+
+    due_at: datetime
+    routine_id: int
+
+    @property
+    def source(self) -> str:
+        """Return the namespace the seen-key check uses for fires."""
+        return ROUTINE
+
+    @property
+    def key(self) -> str:
+        """Return what tells this fire from any other."""
+        return f"{self.routine_id}@{self.due_at.isoformat()}"
+
+    @property
+    def job_id(self) -> str:
+        """Return the id of the job that runs this fire, which is safe in a URL."""
+        return hashlib.sha256(self.key.encode()).hexdigest()[:32]
+
+    @property
+    def conversation_id(self) -> str:
+        """Return the id of the conversation this fire's run uses."""
+        return str(uuid.uuid5(ROUTINE_NAMESPACE, self.job_id))
 
 
 @dataclass(frozen=True)
@@ -116,6 +146,36 @@ class Queue:
                 "kind": REVIEW,
                 "conversation_id": conversation_id,
                 "data": json.dumps(target),
+            },
+        )
+        return job_id
+
+    async def enqueue_routine(self, fire: RoutineFire) -> str | None:
+        """Queue the job for a routine's fire. Return None if this fire was already queued."""
+        if not await self.mark_seen(fire):
+            return None
+        data = {"routine_id": fire.routine_id, "due_at": fire.due_at.isoformat()}
+        await self.redis.xadd(
+            JOBS,
+            {
+                "job_id": fire.job_id,
+                "kind": ROUTINE,
+                "conversation_id": fire.conversation_id,
+                "data": json.dumps(data),
+            },
+        )
+        return fire.job_id
+
+    async def enqueue_workflow(self, workflow_id: int, conversation_id: str) -> str:
+        """Queue a run of a workflow, started by hand, in the given conversation."""
+        job_id = uuid.uuid4().hex
+        await self.redis.xadd(
+            JOBS,
+            {
+                "job_id": job_id,
+                "kind": WORKFLOW,
+                "conversation_id": conversation_id,
+                "data": json.dumps({"workflow_id": workflow_id}),
             },
         )
         return job_id
@@ -268,6 +328,18 @@ class Queue:
                 yield event
                 if event["kind"] in ENDING_EVENTS:
                     return
+
+    async def unfinished(self) -> dict[str, str]:
+        """Return the job each conversation has queued or running, by conversation id."""
+        entries = cast(
+            "list[tuple[str, dict[str, str]]]",
+            await self.redis.xrange(JOBS, count=UNFINISHED_SCAN),
+        )
+        return {
+            fields["conversation_id"]: fields["job_id"]
+            for _, fields in entries
+            if fields.get("conversation_id")
+        }
 
     async def consumers(self) -> list[dict[str, Any]]:
         """Return the group's consumers, or none if the group does not exist yet."""

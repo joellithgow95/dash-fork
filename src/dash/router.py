@@ -5,7 +5,17 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-from dash.queue import ARTIFACT_WRITE, CHAT, DREAM, RESUME, REVIEW, UPDATE, Job
+from dash.queue import (
+    ARTIFACT_WRITE,
+    CHAT,
+    DREAM,
+    RESUME,
+    REVIEW,
+    ROUTINE,
+    UPDATE,
+    WORKFLOW,
+    Job,
+)
 
 
 class Action(StrEnum):
@@ -48,6 +58,8 @@ KIND_ACTIONS: dict[str, Action] = {
     DREAM: Action.DREAM,
     RESUME: Action.RESUME,
     REVIEW: Action.REVIEW,
+    ROUTINE: Action.ROUTINE,
+    WORKFLOW: Action.WORKFLOW,
 }
 
 

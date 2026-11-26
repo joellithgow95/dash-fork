@@ -159,10 +159,13 @@ async def _worker() -> None:
         hub_tools,
         inbox_tools,
         memory_tools,
+        routine_tools,
         sandbox_tools,
         source_tools,
+        thread_tools,
         web_tools,
         wiki_tools,
+        workflow_tools,
     )
     from dash.agent.web import Fetcher
     from dash.agent.workspace import parse_profiles
@@ -178,9 +181,14 @@ async def _worker() -> None:
     from dash.memory import Bedrock
     from dash.model_catalog import ModelCatalog
     from dash.queue import Queue
+    from dash.routines import utcnow
+    from dash.routines.db import RoutineStore
+    from dash.routines.models import RoutineLimits
     from dash.sources.db import SourceStore
+    from dash.threads.db import TaskStore
     from dash.wiki import Wiki, with_wiki
     from dash.worker import Worker
+    from dash.workflows.db import WorkflowStore
 
     settings = Settings.from_env()
     if settings.wiki_enabled and not settings.sandbox_host:
@@ -211,6 +219,9 @@ async def _worker() -> None:
         httpx.AsyncClient(timeout=20, headers={"User-Agent": "dash"}) as http,
     ):
         inbox = InboxStore(store.sessions)
+        workflows = WorkflowStore(store.sessions)
+        routines = RoutineStore(store.sessions)
+        tasks = TaskStore(store.sessions)
         artifact_store = ArtifactStore(store.sessions)
         wiki = None
         sandbox = None
@@ -220,7 +231,18 @@ async def _worker() -> None:
             web_tools(Fetcher(http)),
             memory_tools(store, bedrock),
             inbox_tools(inbox, artifact_store),
+            thread_tools(tasks, store),
             source_tools(SourceStore(store.sessions)),
+            routine_tools(
+                routines,
+                RoutineLimits(
+                    agent_floor_minutes=settings.routine_agent_floor_minutes,
+                    agent_max=settings.routine_agent_max,
+                    timezone=settings.routine_timezone,
+                ),
+                utcnow,
+            ),
+            workflow_tools(workflows, models.keys(), catalog),
         ]
         profiles = parse_profiles(settings.workspace_profiles) if settings.sandbox_host else {}
         if settings.sandbox_host:
@@ -274,9 +296,14 @@ async def _worker() -> None:
                 catalog=catalog,
                 models=models,
                 allow_skip=settings.agent_allow_skip,
+                workflows=workflows,
+                routines=routines,
                 sandbox=sandbox,
+                tasks=tasks,
                 artifacts=artifact_service,
+                thread_idle_days=settings.thread_idle_days,
                 turn_timeout_seconds=settings.turn_timeout_seconds,
+                workspaces=workspaces,
             ).run(stop)
         finally:
             if files_client is not None:

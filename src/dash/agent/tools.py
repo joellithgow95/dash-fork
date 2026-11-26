@@ -1,6 +1,6 @@
 """The agent's own tools: sandbox, hubs, wiki, web, memories, inbox, sources and artifacts."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from itertools import accumulate
 from typing import Annotated, Any
@@ -18,7 +18,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from dash.agent.deps import TurnDeps
 from dash.agent.hubs import Workspaces
-from dash.agent.policy import READ_ONLY
+from dash.agent.policy import INTERNAL, READ_ONLY
 from dash.agent.sandbox import CommandResult, Sandbox
 from dash.agent.web import Fetcher, RefusedError
 from dash.agent.workspace import Profile
@@ -39,11 +39,17 @@ from dash.artifacts.models import (
     PatchError,
 )
 from dash.artifacts.service import ArtifactService
-from dash.db import Store
+from dash.catalog import Catalog, Selection
+from dash.db import Store, Workflow
 from dash.files import FilesError
 from dash.inbox import MESSAGE
 from dash.inbox.db import InboxStore
 from dash.memory import DUPLICATE_DISTANCE, Embedder
+from dash.modes import DEFAULT_MODE
+from dash.routines import CURSOR_PREFIX as ROUTINE_CURSOR_PREFIX
+from dash.routines.db import RoutineStore
+from dash.routines.models import NewRoutine, RoutineLimits, RoutineMode, RoutineOut
+from dash.routines.service import RoutineRefusedError, create_routine
 from dash.sources.api import (
     DEFAULT_MINUTES,
     NewSource,
@@ -58,9 +64,24 @@ from dash.sources.db import (
     decode_cursor,
     encode_cursor,
 )
+from dash.threads import (
+    MAX_NEW_TASKS,
+    MAX_NOTE_CHARS,
+    MAX_TITLE_CHARS,
+    ResolvedBy,
+    TaskStatus,
+)
+from dash.threads.db import TaskLimitError, TaskStore
+from dash.threads.models import TaskOut, is_open
 from dash.wiki import Wiki
+from dash.workflows import Owner
+from dash.workflows.db import WorkflowStore
+from dash.workflows.models import NewWorkflow, Step, WorkflowOut, settings_refusal, workflow_values
 
 BAD_CURSOR = "Bad cursor. Call list_sources again without a cursor."
+BAD_ROUTINE_CURSOR = "Bad cursor. Call list_routines again without a cursor."
+ROUTINE_LIMIT_DEFAULT = 25
+ROUTINE_LIMIT_MAX = 100
 MEMORY_RESULTS = 8
 PAGE_ENVELOPE_CHARS = 200
 SOURCE_LIMIT_DEFAULT = 25
@@ -105,6 +126,12 @@ class SourcePage(Page):
     """A page of sources."""
 
     sources: list[SourceRow]
+
+
+class RoutinePage(Page):
+    """A page of routines."""
+
+    routines: list[RoutineOut]
 
 
 def fit_page[Row: BaseModel](rows: Sequence[Row]) -> list[Row]:
@@ -317,6 +344,183 @@ def source_tools(sources: SourceStore) -> FunctionToolset[TurnDeps]:
             if row is None
             else SourceRow.model_validate(row)
         )
+
+    return tools
+
+
+TaskTitle = Annotated[str, Field(min_length=1, max_length=MAX_TITLE_CHARS)]
+
+
+def thread_tools(tasks: TaskStore, store: Store) -> FunctionToolset[TurnDeps]:
+    """Return the `add_tasks`, `update_task` and `resolve_thread` tools."""
+    tools = FunctionToolset[TurnDeps]()
+
+    @tools.tool(metadata=INTERNAL)
+    async def add_tasks(
+        ctx: RunContext[TurnDeps],
+        titles: Annotated[list[TaskTitle], Field(min_length=1, max_length=MAX_NEW_TASKS)],
+    ) -> list[TaskOut] | str:
+        """Add steps to this thread's task list, in order, and return them with their ids."""
+        try:
+            rows = await tasks.add(ctx.deps.conversation_id, titles)
+        except TaskLimitError as ex:
+            return f"Refused: {ex}"
+        return [TaskOut.from_row(row) for row in rows]
+
+    @tools.tool(metadata=INTERNAL)
+    async def update_task(ctx: RunContext[TurnDeps], id: int, status: TaskStatus) -> TaskOut | str:
+        """Set a task to pending, in_progress, done or dropped."""
+        held = await tasks.get(ctx.deps.conversation_id, id)
+        if held is None:
+            return f"Refused: this thread has no task {id}."
+        if held.fixed and status == TaskStatus.DROPPED:
+            return f"Refused: task {id} is fixed and cannot be dropped."
+        row = await tasks.set_status(ctx.deps.conversation_id, id, status)
+        return TaskOut.from_row(row or held)
+
+    @tools.tool(metadata=INTERNAL)
+    async def resolve_thread(
+        ctx: RunContext[TurnDeps], note: Annotated[str, Field(max_length=MAX_NOTE_CHARS)]
+    ) -> str:
+        """Resolve this thread once the person's request is finished, with a one-line note."""
+        remaining = [t for t in await tasks.tasks(ctx.deps.conversation_id) if is_open(t)]
+        if remaining:
+            names = "; ".join(f"#{t.id} {t.title}" for t in remaining)
+            return f"Refused: these tasks are still open: {names}."
+        await store.resolve_conversation(ctx.deps.conversation_id, ResolvedBy.AGENT, note)
+        return "Resolved."
+
+    return tools
+
+
+def routine_tools(
+    routines: RoutineStore, limits: RoutineLimits, clock: Callable[[], datetime]
+) -> FunctionToolset[TurnDeps]:
+    """Return the `list_routines`, `schedule_routine` and `cancel_routine` tools."""
+    tools = FunctionToolset[TurnDeps]()
+
+    @tools.tool_plain(metadata=READ_ONLY)
+    async def list_routines(
+        enabled: bool | None = None,
+        limit: Annotated[int, Field(ge=1, le=ROUTINE_LIMIT_MAX)] = ROUTINE_LIMIT_DEFAULT,
+        cursor: str | None = None,
+    ) -> RoutinePage | str:
+        """List the routines, by id, with the total that match and a cursor for more."""
+        try:
+            after_id = 0 if cursor is None else decode_cursor(cursor, ROUTINE_CURSOR_PREFIX)
+        except BadCursorError:
+            return BAD_ROUTINE_CURSOR
+        now = clock()
+        found = await routines.page(after_id, limit + 1, enabled)
+        page = fit_page([RoutineOut.from_row(row, now) for row in found[:limit]])
+        return RoutinePage(
+            next_cursor=(
+                encode_cursor(page[-1].id, ROUTINE_CURSOR_PREFIX)
+                if len(found) > len(page)
+                else None
+            ),
+            routines=page,
+            total=await routines.count(enabled),
+        )
+
+    @tools.tool_plain
+    async def schedule_routine(
+        name: str | None = None,
+        prompt: str | None = None,
+        workflow_id: int | None = None,
+        cron: str | None = None,
+        run_at: datetime | None = None,
+        timezone: str | None = None,
+    ) -> RoutineOut | str:
+        """Run a prompt or a workflow on a schedule, as a new conversation each time."""
+        now = clock()
+        try:
+            spec = NewRoutine(
+                cron=cron,
+                name=name,
+                prompt=prompt,
+                workflow_id=workflow_id,
+                run_at=run_at,
+                timezone=timezone,
+            )
+            row = await create_routine(routines, spec, Owner.AGENT, limits, now)
+        except ValidationError as ex:
+            return refusal(ex)
+        except RoutineRefusedError as ex:
+            return f"Refused: {ex}"
+        return RoutineOut.from_row(row, now)
+
+    @tools.tool_plain
+    async def cancel_routine(id: int) -> RoutineOut | str:
+        """Stop a routine from firing. It stays listed, and a person can resume it."""
+        row = await routines.update(id, enabled=False, next_run_at=None)
+        if row is None:
+            return f"Refused: routine {id} does not exist."
+        return RoutineOut.from_row(row, clock())
+
+    return tools
+
+
+def workflow_tools(
+    workflows: WorkflowStore, models: Collection[str], catalog: Catalog
+) -> FunctionToolset[TurnDeps]:
+    """Return the `list_workflows` and `save_workflow` tools."""
+    tools = FunctionToolset[TurnDeps]()
+
+    @tools.tool_plain(metadata=READ_ONLY)
+    async def list_workflows() -> list[WorkflowOut]:
+        """List the saved workflows, with their triggers and when each last ran."""
+        rows, triggers, last = (
+            await workflows.workflows(),
+            await workflows.triggers(),
+            await workflows.last_runs(),
+        )
+        return fit_page(
+            [
+                WorkflowOut.from_row(
+                    row, [t for t in triggers if t.workflow_id == row.id], last.get(row.id)
+                )
+                for row in rows
+            ]
+        )
+
+    @tools.tool_plain
+    async def save_workflow(
+        name: str,
+        instructions: str,
+        steps: list[Step] | None = None,
+        mode: RoutineMode = DEFAULT_MODE,
+        model: str | None = None,
+        mounts: list[Selection] | None = None,
+        id: int | None = None,
+    ) -> WorkflowOut | str:
+        """Save a workflow, or replace every field of the workflow with the given id."""
+        try:
+            spec = NewWorkflow(
+                instructions=instructions,
+                mode=mode,
+                model=model,
+                mounts=mounts or [],
+                name=name,
+                steps=steps or [],
+            )
+        except ValidationError as ex:
+            return refusal(ex)
+        refused = settings_refusal(spec.model, spec.mounts, models, catalog, spec.steps)
+        if refused:
+            return f"Refused: {refused}"
+        if id is None:
+            row = await workflows.add(Workflow(**workflow_values(spec), owner=Owner.AGENT.value))
+        else:
+            current = await workflows.get(id)
+            if current is None:
+                return f"Refused: workflow {id} does not exist."
+            if current.builtin:
+                return f"Refused: workflow {id} is built in. A person can change it in Workflows."
+            row = await workflows.update(id, **workflow_values(spec))
+            if row is None:
+                return f"Refused: workflow {id} does not exist."
+        return WorkflowOut.from_row(row, await workflows.triggers(row.id))
 
     return tools
 

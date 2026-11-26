@@ -28,6 +28,8 @@ data:
   {{- $sources = append $sources (printf "atom:%s" .Values.upstream.feed.url) }}
   {{- end }}
   SCRAPE_SOURCES: {{ ternary (join " " $sources) "" .Values.scrape.enabled | quote }}
+  SCRAPE_SCHEDULE: {{ ternary .Values.scrape.schedule "" .Values.scrape.enabled | quote }}
+  DREAM_SCHEDULE: {{ ternary .Values.wiki.schedule "" .Values.wiki.enabled | quote }}
   WORKSPACE_CATALOG: {{ .Values.workspace.catalog | toJson | quote }}
   WORKSPACE_PROFILES: {{ .Values.sandbox.profiles | toJson | quote }}
   FILES_MAX_BYTES: {{ .Values.sandbox.files.maxBytes | int | quote }}

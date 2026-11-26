@@ -24,11 +24,15 @@ from dash.modes import DEFAULT_MODE, Mode
 from dash.nango import Nango
 from dash.origin import Origin
 from dash.queue import Queue
+from dash.threads import Facts, ResolvedBy, State, Status
+from dash.threads.db import TaskStore
+from dash.threads.models import TaskOut, state_of
 from dash.wiki import PAGE_NAME, page_title
 
 STATIC = Path(__file__).parent / "static"
 DEFAULT_CONVERSATIONS = 50
 MAX_CONVERSATIONS = 200
+NO_FACTS = Facts()
 
 
 class NewMessage(BaseModel):
@@ -66,14 +70,36 @@ class WikiPageDetail(BaseModel):
     updated_at: datetime
 
 
-def conversation_json(conversation: Conversation) -> dict[str, Any]:
+def thread_json(
+    conversation: Conversation, facts: Facts = NO_FACTS, job_id: str | None = None
+) -> dict[str, Any]:
+    """Return a conversation's thread fields: its status, derived state, progress and job."""
+    state = state_of(conversation, facts, working=job_id is not None)
+    resolved_at = conversation.resolved_at
+    return {
+        "status": conversation.status,
+        "state": state.value,
+        "tasks": {"done": facts.closed, "total": facts.total},
+        "resolved_at": resolved_at.isoformat() if resolved_at else None,
+        "resolved_by": conversation.resolved_by,
+        "resolved_note": conversation.resolved_note,
+        "job_id": job_id if state == State.WORKING else None,
+    }
+
+
+def conversation_json(
+    conversation: Conversation, facts: Facts = NO_FACTS, job_id: str | None = None
+) -> dict[str, Any]:
     return {
         "id": str(conversation.id),
         "title": conversation.title,
         "mode": conversation.mode,
         "model": conversation.model,
         "origin": conversation.origin,
+        "workflow_id": conversation.workflow_id,
+        "routine_id": conversation.routine_id,
         "updated_at": conversation.updated_at.isoformat(),
+        **thread_json(conversation, facts, job_id),
     }
 
 
@@ -102,6 +128,7 @@ def create_app(
     wiki_enabled: bool = False,
     public: dict[str, str] | None = None,
     routers: Sequence[APIRouter] = (),
+    tasks: TaskStore | None = None,
     allow_skip: bool = True,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
@@ -114,10 +141,21 @@ def create_app(
     @app.get("/")
     @app.get("/c/{conversation_id}")
     @app.get("/memories")
+    @app.get("/memories/{memory_id}")
     @app.get("/apps")
     @app.get("/data")
     @app.get("/live")
     @app.get("/inbox")
+    @app.get("/timeline")
+    @app.get("/sources")
+    @app.get("/sources/{source_id}")
+    @app.get("/threads")
+    @app.get("/workflows")
+    @app.get("/workflows/{workflow_id}")
+    @app.get("/routines")
+    @app.get("/routines/{routine_id}")
+    @app.get("/rules")
+    @app.get("/rules/{rule_id}")
     @app.get("/wiki")
     @app.get("/wiki/{name}")
     @app.get("/artifacts")
@@ -127,6 +165,17 @@ def create_app(
     async def index() -> FileResponse:
         return FileResponse(STATIC / "index.html")
 
+    async def described(rows: Sequence[Conversation]) -> list[dict[str, Any]]:
+        facts = await store.thread_facts([row.id for row in rows])
+        running = await queue.unfinished()
+        return [
+            conversation_json(row, facts.get(row.id, NO_FACTS), running.get(str(row.id)))
+            for row in rows
+        ]
+
+    async def one(conversation: Conversation) -> dict[str, Any]:
+        return (await described([conversation]))[0]
+
     @app.get("/api/config")
     async def config() -> dict[str, Any]:
         return {"nango": nango.enabled, "allow_skip": allow_skip, **(public or {})}
@@ -135,10 +184,11 @@ def create_app(
     async def conversations(
         origin: Annotated[list[Origin] | None, Query()] = None,
         q: str | None = None,
+        status: Status | None = None,
         limit: Annotated[int, Query(ge=1, le=MAX_CONVERSATIONS)] = DEFAULT_CONVERSATIONS,
     ) -> list[dict[str, Any]]:
-        rows = await store.conversations(limit, origins=origin or (), query=q)
-        return [conversation_json(c) for c in rows]
+        rows = await store.conversations(limit, origins=origin or (), query=q, status=status)
+        return await described(rows)
 
     @app.post("/api/conversations", status_code=201)
     async def create_conversation() -> dict[str, Any]:
@@ -149,6 +199,7 @@ def create_app(
             "mode": conversation.mode,
             "model": conversation.model,
             "origin": conversation.origin,
+            **thread_json(conversation),
         }
 
     @app.get("/api/conversations/{conversation_id}")
@@ -156,7 +207,7 @@ def create_app(
         conversation = await store.conversation(conversation_id)
         if conversation is None:
             raise HTTPException(404, "No such conversation.")
-        return conversation_json(conversation)
+        return await one(conversation)
 
     @app.put("/api/conversations/{conversation_id}/mode")
     async def set_mode(conversation_id: uuid.UUID, body: ModeChange) -> dict[str, Any]:
@@ -165,7 +216,7 @@ def create_app(
         conversation = await store.set_conversation_mode(conversation_id, body.mode)
         if conversation is None:
             raise HTTPException(404, "No such conversation.")
-        return conversation_json(conversation)
+        return await one(conversation)
 
     @app.get("/api/models")
     async def list_models() -> list[dict[str, str]]:
@@ -180,7 +231,7 @@ def create_app(
         conversation = await store.set_conversation_model(conversation_id, stored)
         if conversation is None:
             raise HTTPException(404, "No such conversation.")
-        return conversation_json(conversation)
+        return await one(conversation)
 
     @app.post("/api/conversations/{conversation_id}/plan/approve")
     async def approve_plan(conversation_id: uuid.UUID) -> dict[str, Any]:
@@ -190,7 +241,38 @@ def create_app(
         if conversation.mode != Mode.PLAN:
             raise HTTPException(409, "The conversation is not in plan mode.")
         approved = await store.set_conversation_mode(conversation_id, DEFAULT_MODE)
-        return conversation_json(approved or conversation)
+        return await one(approved or conversation)
+
+    @app.post("/api/conversations/{conversation_id}/read", status_code=204)
+    async def mark_read(conversation_id: uuid.UUID) -> None:
+        if not await store.mark_conversation_read(conversation_id):
+            raise HTTPException(404, "No such conversation.")
+
+    @app.post("/api/conversations/{conversation_id}/resolve")
+    async def resolve(conversation_id: uuid.UUID) -> dict[str, Any]:
+        conversation = await store.conversation(conversation_id)
+        if conversation is None:
+            raise HTTPException(404, "No such conversation.")
+        facts = await store.thread_facts([conversation_id])
+        if facts.get(conversation_id, NO_FACTS).needs:
+            raise HTTPException(409, "Answer the thread's approvals before resolving it.")
+        resolved = await store.resolve_conversation(conversation_id, ResolvedBy.USER)
+        return await one(resolved or conversation)
+
+    @app.post("/api/conversations/{conversation_id}/reopen")
+    async def reopen(conversation_id: uuid.UUID) -> dict[str, Any]:
+        conversation = await store.reopen_conversation(conversation_id)
+        if conversation is None:
+            raise HTTPException(404, "No such conversation.")
+        return await one(conversation)
+
+    @app.get("/api/conversations/{conversation_id}/tasks")
+    async def thread_tasks(conversation_id: uuid.UUID) -> list[TaskOut]:
+        if await store.conversation(conversation_id) is None:
+            raise HTTPException(404, "No such conversation.")
+        if tasks is None:
+            return []
+        return [TaskOut.from_row(row) for row in await tasks.tasks(conversation_id)]
 
     @app.delete("/api/conversations/{conversation_id}", status_code=204)
     async def delete_conversation(conversation_id: uuid.UUID) -> None:
@@ -374,7 +456,7 @@ def create_app(
 
 
 def create_production_app() -> FastAPI:
-    """uvicorn factory: wires real Postgres, Redis, Bedrock, Nango and the files sidecar."""
+    """uvicorn factory: wires Postgres, Redis, Bedrock, Nango, workflows and the files sidecar."""
     from dash.artifacts.api import create_router as create_artifacts_router
     from dash.artifacts.db import ArtifactStore
     from dash.files.api import create_router as create_files_router
@@ -382,9 +464,15 @@ def create_production_app() -> FastAPI:
     from dash.inbox.api import create_router as create_inbox_router
     from dash.inbox.db import InboxStore
     from dash.memory import Bedrock
+    from dash.routines.api import create_router as create_routines_router
+    from dash.routines.builtin import builtin_specs
+    from dash.routines.db import RoutineStore
+    from dash.routines.models import RoutineLimits
     from dash.sources.api import create_router as create_sources_router
     from dash.sources.db import SourceStore
     from dash.webhook import create_router as create_webhook_router
+    from dash.workflows.api import create_router as create_workflows_router
+    from dash.workflows.db import WorkflowStore
 
     settings = Settings.from_env()
     store = Store.from_url(settings.database_url)
@@ -392,6 +480,9 @@ def create_production_app() -> FastAPI:
     nango = Nango(settings.nango_url, settings.nango_secret_key)
     catalog = Catalog.parse(settings.workspace_catalog)
     models = ModelCatalog.parse(settings.agent_models)
+    workflows = WorkflowStore(store.sessions)
+    routines = RoutineStore(store.sessions)
+    tasks = TaskStore(store.sessions)
     files = (
         FilesClient(settings.files_url, max_bytes=settings.files_max_bytes)
         if settings.files_url
@@ -415,6 +506,7 @@ def create_production_app() -> FastAPI:
         catalog=catalog,
         models=models,
         files=files,
+        tasks=tasks,
         wiki_enabled=settings.wiki_enabled,
         allow_skip=settings.agent_allow_skip,
         public={
@@ -430,7 +522,33 @@ def create_production_app() -> FastAPI:
             create_sources_router(
                 store=SourceStore(store.sessions), configured=settings.scrape_sources
             ),
-            create_webhook_router(store=store, queue=queue, secret=settings.webhook_secret),
+            create_routines_router(
+                store=routines,
+                queue=queue,
+                limits=RoutineLimits(
+                    agent_floor_minutes=settings.routine_agent_floor_minutes,
+                    agent_max=settings.routine_agent_max,
+                    timezone=settings.routine_timezone,
+                ),
+                builtins=builtin_specs(settings.scrape_schedule, settings.dream_schedule),
+            ),
+            create_workflows_router(
+                workflows=workflows,
+                routines=routines,
+                store=store,
+                queue=queue,
+                tasks=tasks,
+                catalog=catalog,
+                models=models,
+            ),
+            create_webhook_router(
+                store=store,
+                queue=queue,
+                workflows=workflows,
+                secret=settings.webhook_secret,
+                models={choice.id for choice in models.choices},
+                catalog=catalog,
+            ),
             create_inbox_router(store=InboxStore(store.sessions), queue=queue),
             create_files_router(files=files, max_bytes=settings.files_max_bytes),
             create_artifacts_router(store=ArtifactStore(store.sessions), files=files, queue=queue),

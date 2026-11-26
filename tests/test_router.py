@@ -1,6 +1,16 @@
 import pytest
 
-from dash.queue import ARTIFACT_WRITE, CHAT, DREAM, RESUME, REVIEW, UPDATE, Job
+from dash.queue import (
+    ARTIFACT_WRITE,
+    CHAT,
+    DREAM,
+    RESUME,
+    REVIEW,
+    ROUTINE,
+    UPDATE,
+    WORKFLOW,
+    Job,
+)
 from dash.router import Action, RoutedBy, route
 
 
@@ -12,6 +22,8 @@ from dash.router import Action, RoutedBy, route
         (DREAM, Action.DREAM),
         (RESUME, Action.RESUME),
         (REVIEW, Action.REVIEW),
+        (ROUTINE, Action.ROUTINE),
+        (WORKFLOW, Action.WORKFLOW),
     ],
 )
 def test_a_job_kind_with_one_action_is_routed_by_rule(kind: str, action: Action) -> None:

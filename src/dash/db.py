@@ -1,6 +1,7 @@
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Self, cast
@@ -11,6 +12,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -20,6 +22,7 @@ from sqlalchemy import (
     UniqueConstraint,
     case,
     delete,
+    exists,
     func,
     select,
     update,
@@ -34,13 +37,14 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from dash.inbox import APPROVAL, OPEN
 from dash.modes import DEFAULT_MODE, Mode
 from dash.origin import Origin
 from dash.router import Action, Decision
+from dash.threads import CLOSED, Facts, ResolvedBy, Status, TaskStatus
+from dash.workflows import Owner, TriggerKind
 
 MIGRATIONS = Path(__file__).parent / "migrations"
-
-# Titan Text Embeddings v2 at its default size. Changing it needs a migration and a re-embed.
 EMBED_DIM = 1024
 
 
@@ -60,10 +64,121 @@ class Conversation(Base):
     origin: Mapped[str] = mapped_column(
         Text, default=Origin.CHAT.value, server_default=Origin.CHAT.value
     )
+    workflow_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("workflows.id", ondelete="SET NULL"), index=True, default=None
+    )
+    routine_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("triggers.id", ondelete="SET NULL"), index=True, default=None
+    )
+    status: Mapped[str] = mapped_column(
+        Text, default=Status.OPEN.value, server_default=Status.OPEN.value, index=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    resolved_by: Mapped[str | None] = mapped_column(Text, default=None)
+    resolved_note: Mapped[str | None] = mapped_column(Text, default=None)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+
+
+class ThreadTask(Base):
+    """One task of a thread's list, kept by the agent and read by the person as progress."""
+
+    __tablename__ = "thread_tasks"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    fixed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    position: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(
+        Text, default=TaskStatus.PENDING.value, server_default=TaskStatus.PENDING.value
+    )
+    title: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Workflow(Base):
+    """What a run does: instructions, optional steps, and the thread settings it starts with."""
+
+    __tablename__ = "workflows"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    builtin: Mapped[str | None] = mapped_column(Text, unique=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    instructions: Mapped[str] = mapped_column(Text)
+    labels: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    mode: Mapped[str] = mapped_column(
+        Text, default=DEFAULT_MODE.value, server_default=DEFAULT_MODE.value
+    )
+    model: Mapped[str | None] = mapped_column(Text, default=None)
+    mounts: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    name: Mapped[str] = mapped_column(Text)
+    owner: Mapped[str] = mapped_column(Text)
+    steps: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Trigger(Base):
+    """What starts a workflow: a schedule, or an event such as a GitHub pull request."""
+
+    __tablename__ = "triggers"
+    __table_args__ = (
+        CheckConstraint(
+            "kind <> 'schedule' OR (cron IS NULL) <> (run_at IS NULL)",
+            name="triggers_one_schedule",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    cron: Mapped[str | None] = mapped_column(Text, default=None)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    kind: Mapped[str] = mapped_column(
+        Text, default=TriggerKind.SCHEDULE.value, server_default=TriggerKind.SCHEDULE.value
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    next_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=None, index=True
+    )
+    owner: Mapped[str] = mapped_column(Text)
+    owns_workflow: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    run_job_id: Mapped[str | None] = mapped_column(Text, default=None)
+    run_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    timezone: Mapped[str] = mapped_column(Text, default="UTC")
+    workflow_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("workflows.id", ondelete="CASCADE"), index=True
+    )
+
+
+@dataclass
+class Routine:
+    """A schedule trigger read together with its workflow."""
+
+    created_at: datetime | None = None
+    cron: str | None = None
+    enabled: bool = True
+    expires_at: datetime | None = None
+    id: int = 0
+    labels: dict[str, Any] = field(default_factory=dict[str, Any])
+    last_run_at: datetime | None = None
+    mode: str = DEFAULT_MODE.value
+    name: str = ""
+    next_run_at: datetime | None = None
+    owner: str = Owner.USER.value
+    prompt: str = ""
+    run_at: datetime | None = None
+    run_job_id: str | None = None
+    run_started_at: datetime | None = None
+    timezone: str = "UTC"
+    workflow_id: int | None = None
 
 
 class Message(Base):
@@ -75,7 +190,6 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(Text)
     content: Mapped[str] = mapped_column(Text)
-    # The ordered stream behind an assistant reply: text, reasoning, tool, status, memories.
     events: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -114,6 +228,20 @@ class InboxItem(Base):
         DateTime(timezone=True), server_default=func.now(), index=True
     )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class WorkspaceMount(Base):
+    """A hub or repository a conversation has loaded into its workspace."""
+
+    __tablename__ = "workspace_mounts"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, default="ro")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class ToolRule(Base):
@@ -197,20 +325,6 @@ class DataSource(Base):
     route: Mapped[str | None] = mapped_column(Text, default=None)
 
 
-class WorkspaceMount(Base):
-    """A hub or repository a conversation has loaded into its workspace."""
-
-    __tablename__ = "workspace_mounts"
-
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
-    )
-    kind: Mapped[str] = mapped_column(Text, primary_key=True)
-    name: Mapped[str] = mapped_column(Text, primary_key=True)
-    mode: Mapped[str] = mapped_column(Text, default="ro")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
 class Artifact(Base):
     """Metadata for a durable, git-backed artifact stored in a hub."""
 
@@ -233,14 +347,12 @@ class Artifact(Base):
 
 
 def async_url(url: str) -> str:
-    # Most tooling hands out postgresql:// DSNs; SQLAlchemy needs the driver named.
     return make_url(url).set(drivername="postgresql+asyncpg").render_as_string(hide_password=False)
 
 
 def alembic_config(url: str) -> Config:
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS))
-    # Passed via attributes, not set_main_option, so a `%` in the password isn't interpolated.
     config.attributes["url"] = async_url(url)
     return config
 
@@ -257,7 +369,6 @@ class Store:
 
     @classmethod
     def from_url(cls, url: str) -> Self:
-        # Lazy: no connection is made until the first query.
         return cls(create_async_engine(async_url(url), pool_size=5, pool_pre_ping=True))
 
     @classmethod
@@ -283,9 +394,12 @@ class Store:
         *,
         origins: Sequence[Origin] = (),
         query: str | None = None,
+        status: Status | None = None,
     ) -> Sequence[Conversation]:
-        """Return the most recently active conversations, narrowed by origin and title."""
+        """Return the most recently active conversations, narrowed by origin, title and status."""
         statement = select(Conversation).order_by(Conversation.updated_at.desc()).limit(limit)
+        if status is not None:
+            statement = statement.where(Conversation.status == status.value)
         if origins:
             statement = statement.where(Conversation.origin.in_([o.value for o in origins]))
         if query is not None:
@@ -302,6 +416,8 @@ class Store:
         mode: Mode = DEFAULT_MODE,
         model: str | None = None,
         origin: Origin = Origin.CHAT,
+        routine_id: int | None = None,
+        workflow_id: int | None = None,
     ) -> Conversation:
         conversation = Conversation(
             id=conversation_id or uuid.uuid4(),
@@ -309,6 +425,8 @@ class Store:
             mode=mode.value,
             model=model,
             origin=origin.value,
+            routine_id=routine_id,
+            workflow_id=workflow_id,
         )
         async with self._session() as session, session.begin():
             session.add(conversation)
@@ -378,10 +496,125 @@ class Store:
             conversation = await session.get(Conversation, conversation_id)
             if conversation is not None:
                 conversation.updated_at = func.now()
-                # The first user message names the conversation.
                 if role == "user" and conversation.title == "New conversation":
                     conversation.title = content.strip().splitlines()[0][:80] or conversation.title
+                if role == "user":
+                    conversation.read_at = func.now()
+                    conversation.status = Status.OPEN.value
+                    conversation.resolved_at = None
+                    conversation.resolved_by = None
+                    conversation.resolved_note = None
+                elif role == "assistant":
+                    conversation.replied_at = func.now()
         return message
+
+    async def resolve_conversation(
+        self, conversation_id: uuid.UUID, by: ResolvedBy, note: str = ""
+    ) -> Conversation | None:
+        """Resolve an open conversation and return it, or None if it is not open."""
+        statement = (
+            update(Conversation)
+            .where(Conversation.id == conversation_id, Conversation.status == Status.OPEN.value)
+            .values(
+                status=Status.RESOLVED.value,
+                resolved_at=func.now(),
+                resolved_by=by.value,
+                resolved_note=note or None,
+            )
+            .returning(Conversation)
+            .execution_options(populate_existing=True)
+        )
+        async with self._session() as session, session.begin():
+            return (await session.scalars(statement)).one_or_none()
+
+    async def reopen_conversation(self, conversation_id: uuid.UUID) -> Conversation | None:
+        """Open the given conversation again and return it, or None if there is none."""
+        statement = (
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(
+                status=Status.OPEN.value, resolved_at=None, resolved_by=None, resolved_note=None
+            )
+            .returning(Conversation)
+            .execution_options(populate_existing=True)
+        )
+        async with self._session() as session, session.begin():
+            return (await session.scalars(statement)).one_or_none()
+
+    async def mark_conversation_read(self, conversation_id: uuid.UUID) -> bool:
+        """Record that the person has read the conversation. Return True if it exists."""
+        async with self._session() as session, session.begin():
+            result = await session.execute(
+                update(Conversation)
+                .where(Conversation.id == conversation_id)
+                .values(read_at=func.now())
+            )
+            return bool(cast("CursorResult[Any]", result).rowcount)
+
+    async def resolve_idle_conversations(self, before: datetime) -> int:
+        """Resolve open conversations last active before the given time. Return how many."""
+        waiting = exists().where(
+            InboxItem.conversation_id == Conversation.id,
+            InboxItem.kind == APPROVAL,
+            InboxItem.status == OPEN,
+        )
+        statement = (
+            update(Conversation)
+            .where(
+                Conversation.status == Status.OPEN.value,
+                Conversation.updated_at < before,
+                ~waiting,
+            )
+            .values(
+                status=Status.RESOLVED.value,
+                resolved_at=func.now(),
+                resolved_by=ResolvedBy.IDLE.value,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        async with self._session() as session, session.begin():
+            result = await session.execute(statement)
+            return int(cast("CursorResult[Any]", result).rowcount)
+
+    async def thread_facts(self, ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, Facts]:
+        """Return, for each given conversation, whether it has an open approval and its tasks."""
+        if not ids:
+            return {}
+        closed = [status.value for status in CLOSED]
+        async with self._session() as session:
+            needing = set(
+                (
+                    await session.scalars(
+                        select(InboxItem.conversation_id)
+                        .where(
+                            InboxItem.conversation_id.in_(ids),
+                            InboxItem.kind == APPROVAL,
+                            InboxItem.status == OPEN,
+                        )
+                        .distinct()
+                    )
+                ).all()
+            )
+            counts = (
+                await session.execute(
+                    select(
+                        ThreadTask.conversation_id,
+                        func.count().filter(ThreadTask.status.in_(closed)),
+                        func.count(),
+                    )
+                    .where(ThreadTask.conversation_id.in_(ids))
+                    .group_by(ThreadTask.conversation_id)
+                )
+            ).all()
+        tallies = {conversation_id: (done, total) for conversation_id, done, total in counts}
+        return {
+            conversation_id: Facts(
+                closed=tallies.get(conversation_id, (0, 0))[0],
+                needs=conversation_id in needing,
+                total=tallies.get(conversation_id, (0, 0))[1],
+            )
+            for conversation_id in ids
+        }
 
     async def turn_history(self, conversation_id: uuid.UUID) -> dict[str, Any] | None:
         """Return the stored turn history of the given conversation, if it has one."""
