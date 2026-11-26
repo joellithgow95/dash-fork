@@ -39,6 +39,10 @@ data:
   FILES_URL: {{ printf "http://dash-sandbox:%v" .Values.sandbox.files.port | quote }}
   {{- end }}
   {{- end }}
+  {{- if .Values.telemetry.enabled }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ include "dash.telemetryEndpoint" . | quote }}
+  TELEMETRY_CAPTURE_CONTENT: {{ .Values.telemetry.captureContent | quote }}
+  {{- end }}
   NANGO_URL: {{ include "dash.nangoUrl" . }}
   NANGO_PUBLIC_URL: {{ include "dash.nangoPublicUrl" . }}
   NANGO_CONNECT_URL: {{ include "dash.nangoConnectUrl" . }}

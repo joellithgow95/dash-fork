@@ -67,3 +67,13 @@ securityContext:
 {{- define "dash.nangoConnectUrl" -}}
 {{ ternary (include "dash.url" (list . .Values.nango.connectHost)) .Values.nango.connectUrl .Values.nango.deploy }}
 {{- end }}
+
+{{- define "dash.telemetryEndpoint" -}}
+{{- if .Values.telemetry.endpoint -}}
+{{- .Values.telemetry.endpoint -}}
+{{- else if .Values.telemetry.collector.deploy -}}
+http://dash-otel-collector:4318
+{{- else -}}
+{{- fail "telemetry.enabled needs telemetry.endpoint or telemetry.collector.deploy" -}}
+{{- end -}}
+{{- end }}

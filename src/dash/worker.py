@@ -23,6 +23,7 @@ from pydantic_ai import CancellationToken, Conversation, DeferredToolResults
 from pydantic_ai.models import Model
 from redis.exceptions import RedisError
 
+from dash import telemetry
 from dash.agent import Delta, Turn, history
 from dash.agent.answers import answers
 from dash.agent.deps import Approval, TurnDeps
@@ -995,6 +996,7 @@ class Worker:
         await flush("text")
 
         awaiting: list[int] = []
+        traceparent = telemetry.traceparent()
         for call in turn.waiting:
             item = await self.inbox.add(
                 kind=APPROVAL,
@@ -1006,6 +1008,7 @@ class Worker:
                     "tool_call_id": call.tool_call_id,
                     "label": call.label,
                     **({"audit": call.audit.model_dump(mode="json")} if call.audit else {}),
+                    **({telemetry.TRACEPARENT: traceparent} if traceparent else {}),
                 },
                 conversation_id=conversation_id,
                 job_id=job.job_id,
@@ -1173,7 +1176,13 @@ class Worker:
         self.deadline = deadline
         try:
             async with deadline:
-                await self.handle(job)
+                with telemetry.job_span(
+                    job_id=job.job_id,
+                    kind=job.kind,
+                    conversation_id=job.conversation_id,
+                    traceparent=job.traceparent,
+                ):
+                    await self.handle(job)
         except Exception as ex:
             if deadline.expired():
                 await self.time_out(job)

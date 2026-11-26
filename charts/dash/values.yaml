@@ -146,6 +146,22 @@ secrets:
   create: false
   values: {}
 
+# OpenTelemetry traces from the api, worker and `dash scrape`, sent over OTLP/HTTP. Off by default:
+# nothing is exported and the chart renders nothing new. Prompts, replies and tool arguments stay
+# out of the spans unless `captureContent` is true.
+telemetry:
+  enabled: false
+  # Where dash sends spans. Empty means the collector below, which needs `collector.deploy`.
+  endpoint: ""
+  captureContent: false
+  # Receives OTLP from dash and forwards it. `exporters` is merged into the collector's exporters
+  # map, and `tracesExporters` names the ones the traces pipeline uses.
+  collector:
+    deploy: true
+    image: otel/opentelemetry-collector:0.164.0
+    exporters: {}
+    tracesExporters: [debug]
+
 # `dash scrape` on a schedule. It checks the sources from the Data panel that are due,
 # plus these fixed <kind>:<target> sources on every run. The API lists them as built in.
 scrape:

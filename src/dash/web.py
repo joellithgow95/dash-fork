@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from dash import telemetry
 from dash.catalog import Catalog, Selection
 from dash.config import Settings
 from dash.db import Conversation, Memory, Store
@@ -474,6 +475,7 @@ def create_production_app() -> FastAPI:
     from dash.workflows.api import create_router as create_workflows_router
     from dash.workflows.db import WorkflowStore
 
+    telemetry.setup("dash-api")
     settings = Settings.from_env()
     store = Store.from_url(settings.database_url)
     queue = Queue.from_url(settings.redis_url)

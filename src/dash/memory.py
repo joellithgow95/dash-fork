@@ -7,9 +7,10 @@ from typing import Any, Protocol
 
 import boto3
 
-# Below this cosine distance a new fact counts as a repeat of a stored one.
+from dash import telemetry
+
+BEDROCK = "aws.bedrock"
 DUPLICATE_DISTANCE = 0.08
-# Above this the memory is not relevant enough to put in the prompt.
 RELEVANT_DISTANCE = 0.65
 
 EXTRACT_PROMPT = """You maintain long-term memory for a personal assistant.
@@ -68,18 +69,32 @@ class Bedrock:
 
     async def embed(self, text: str) -> list[float]:
         body = json.dumps({"inputText": text[:20000], "normalize": True})
-        response = await asyncio.to_thread(
-            self._client.invoke_model, modelId=self._embed_model, body=body
-        )
-        return list(json.loads(response["body"].read())["embedding"])
+        with telemetry.model_span("embeddings", self._embed_model, BEDROCK) as span:
+            response = await asyncio.to_thread(
+                self._client.invoke_model, modelId=self._embed_model, body=body
+            )
+            payload = json.loads(response["body"].read())
+            telemetry.set_usage(span, input_tokens=payload.get("inputTextTokenCount"))
+            telemetry.capture(span, "input.value", text)
+        return list(payload["embedding"])
 
     async def extract(self, user: str, assistant: str) -> list[str]:
         prompt = EXTRACT_PROMPT.format(user=user[:8000], assistant=assistant[:8000])
-        response = await asyncio.to_thread(
-            self._client.converse,
-            modelId=self._extract_model,
-            messages=[{"role": "user", "content": [{"text": prompt}]}],
-            inferenceConfig={"maxTokens": 512, "temperature": 0},
-        )
-        parts = response["output"]["message"]["content"]
-        return parse_facts("".join(p.get("text", "") for p in parts))
+        with telemetry.model_span("chat", self._extract_model, BEDROCK) as span:
+            response = await asyncio.to_thread(
+                self._client.converse,
+                modelId=self._extract_model,
+                messages=[{"role": "user", "content": [{"text": prompt}]}],
+                inferenceConfig={"maxTokens": 512, "temperature": 0},
+            )
+            parts = response["output"]["message"]["content"]
+            text = "".join(p.get("text", "") for p in parts)
+            usage = response.get("usage", {})
+            telemetry.set_usage(
+                span, input_tokens=usage.get("inputTokens"), output_tokens=usage.get("outputTokens")
+            )
+            telemetry.capture(span, "gen_ai.input.messages", telemetry.text_message("user", prompt))
+            telemetry.capture(
+                span, "gen_ai.output.messages", telemetry.text_message("assistant", text)
+            )
+        return parse_facts(text)

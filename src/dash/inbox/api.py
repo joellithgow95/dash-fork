@@ -8,6 +8,7 @@ from dash.db import InboxItem
 from dash.inbox import ALLOW_ALWAYS, APPROVAL, OPEN, RESOLVED
 from dash.inbox.db import InboxStore
 from dash.queue import Queue
+from dash.telemetry import TRACEPARENT
 
 
 class Answer(BaseModel):
@@ -83,7 +84,12 @@ def create_router(*, store: InboxStore, queue: Queue) -> APIRouter:
         if await store.open_in_turn(item.job_id) or item.conversation_id is None:
             return {}
         item_ids = [i.id for i in await store.turn_approvals(item.job_id)]
-        job_id = await queue.enqueue_resume(item.job_id, str(item.conversation_id), item_ids)
+        job_id = await queue.enqueue_resume(
+            item.job_id,
+            str(item.conversation_id),
+            item_ids,
+            parent=str(item.data.get(TRACEPARENT, "")),
+        )
         return {"job_id": job_id} if job_id else {}
 
     @router.post("/{item_id}/dismiss", status_code=204)

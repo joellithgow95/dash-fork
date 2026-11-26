@@ -22,6 +22,8 @@ from typing import Any, Protocol, cast
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
+from dash import telemetry
+
 JOBS = "dash:jobs"
 GROUP = "workers"
 EVENTS_TTL_SECONDS = 3600
@@ -109,6 +111,7 @@ class Job:
     conversation_id: str = ""
     kind: str = CHAT
     data: dict[str, Any] = field(default_factory=dict[str, Any])
+    traceparent: str = ""
 
 
 class Queue:
@@ -117,7 +120,6 @@ class Queue:
 
     @classmethod
     def from_url(cls, url: str) -> "Queue":
-        # redis-py defaults to a 5 s socket timeout, which kills blocking XREADs early.
         return cls(
             Redis.from_url(url, decode_responses=True, socket_timeout=SOCKET_TIMEOUT_SECONDS)  # pyright: ignore[reportUnknownMemberType]
         )
@@ -125,28 +127,37 @@ class Queue:
     async def close(self) -> None:
         await self.redis.aclose()
 
+    async def publish(self, fields: dict[str, str], *, parent: str = "") -> None:
+        """Add a job entry, carrying the trace context of the request that queued it."""
+        with telemetry.publish_span(
+            job_id=fields["job_id"],
+            kind=fields["kind"],
+            conversation_id=fields.get("conversation_id", ""),
+            parent=parent,
+        ) as traceparent:
+            await self.redis.xadd(
+                JOBS, {**fields, **({telemetry.TRACEPARENT: traceparent} if traceparent else {})}
+            )
+
     async def enqueue(self, conversation_id: str) -> str:
         job_id = uuid.uuid4().hex
-        await self.redis.xadd(
-            JOBS, {"job_id": job_id, "kind": CHAT, "conversation_id": conversation_id}
-        )
+        await self.publish({"job_id": job_id, "kind": CHAT, "conversation_id": conversation_id})
         return job_id
 
     async def enqueue_update(self, item: dict[str, Any]) -> str:
         job_id = uuid.uuid4().hex
-        await self.redis.xadd(JOBS, {"job_id": job_id, "kind": UPDATE, "data": json.dumps(item)})
+        await self.publish({"job_id": job_id, "kind": UPDATE, "data": json.dumps(item)})
         return job_id
 
     async def enqueue_review(self, conversation_id: str, target: dict[str, Any]) -> str:
         job_id = uuid.uuid4().hex
-        await self.redis.xadd(
-            JOBS,
+        await self.publish(
             {
                 "job_id": job_id,
                 "kind": REVIEW,
                 "conversation_id": conversation_id,
                 "data": json.dumps(target),
-            },
+            }
         )
         return job_id
 
@@ -155,50 +166,48 @@ class Queue:
         if not await self.mark_seen(fire):
             return None
         data = {"routine_id": fire.routine_id, "due_at": fire.due_at.isoformat()}
-        await self.redis.xadd(
-            JOBS,
+        await self.publish(
             {
                 "job_id": fire.job_id,
                 "kind": ROUTINE,
                 "conversation_id": fire.conversation_id,
                 "data": json.dumps(data),
-            },
+            }
         )
         return fire.job_id
 
     async def enqueue_workflow(self, workflow_id: int, conversation_id: str) -> str:
         """Queue a run of a workflow, started by hand, in the given conversation."""
         job_id = uuid.uuid4().hex
-        await self.redis.xadd(
-            JOBS,
+        await self.publish(
             {
                 "job_id": job_id,
                 "kind": WORKFLOW,
                 "conversation_id": conversation_id,
                 "data": json.dumps({"workflow_id": workflow_id}),
-            },
+            }
         )
         return job_id
 
     async def count_review(self, pr: str, head_sha: str) -> tuple[int, str | None]:
         """Return the PR's review round and the head SHA reviewed before it."""
         rounds = int(await self.redis.incr(f"dash:review:{pr}:rounds"))
-        previous = await self.redis.getset(f"dash:review:{pr}:sha", head_sha)
+        previous = cast("str | None", await self.redis.getset(f"dash:review:{pr}:sha", head_sha))
         await self.redis.expire(f"dash:review:{pr}:rounds", SEEN_TTL_SECONDS)
         await self.redis.expire(f"dash:review:{pr}:sha", SEEN_TTL_SECONDS)
         return rounds, previous
 
     async def enqueue_resume(
-        self, turn_job_id: str, conversation_id: str, item_ids: list[int]
+        self, turn_job_id: str, conversation_id: str, item_ids: list[int], *, parent: str = ""
     ) -> str | None:
         """Queue the one job that continues the given turn. Return None if it was already queued."""
         job_id = uuid.uuid4().hex
         if not await self.redis.set(resumed_key(turn_job_id), job_id, nx=True, ex=SEEN_TTL_SECONDS):
             return None
         data = json.dumps({"item_ids": item_ids})
-        await self.redis.xadd(
-            JOBS,
+        await self.publish(
             {"job_id": job_id, "kind": RESUME, "conversation_id": conversation_id, "data": data},
+            parent=parent,
         )
         return job_id
 
@@ -211,7 +220,7 @@ class Queue:
         job_id = uuid.uuid4().hex
         if not await self.redis.set(DREAM_QUEUED, job_id, nx=True, ex=DREAM_QUEUED_SECONDS):
             return None
-        await self.redis.xadd(JOBS, {"job_id": job_id, "kind": DREAM})
+        await self.publish({"job_id": job_id, "kind": DREAM})
         return job_id
 
     async def dream_since(self) -> datetime | None:
@@ -228,9 +237,7 @@ class Queue:
     async def enqueue_artifact_write(self, payload: dict[str, Any]) -> str:
         """Queue an artifact write job on the shared job stream and return its id."""
         job_id = uuid.uuid4().hex
-        await self.redis.xadd(
-            JOBS, {"job_id": job_id, "kind": ARTIFACT_WRITE, "data": json.dumps(payload)}
-        )
+        await self.publish({"job_id": job_id, "kind": ARTIFACT_WRITE, "data": json.dumps(payload)})
         return job_id
 
     async def wait_for_job(
@@ -276,9 +283,9 @@ class Queue:
             entry_id,
             fields["job_id"],
             fields.get("conversation_id", ""),
-            # Entries from before job kinds are chat turns.
             fields.get("kind", CHAT),
             json.loads(fields.get("data", "{}")),
+            fields.get(telemetry.TRACEPARENT, ""),
         )
 
     async def ack(self, job: Job) -> None:

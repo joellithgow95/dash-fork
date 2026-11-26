@@ -67,7 +67,10 @@ def files(*, host: str, port: int) -> None:
 @click.option("--dry-run", is_flag=True, help="Fetch and print new items without enqueuing.")
 def scrape(*, specs: tuple[str, ...], dry_run: bool) -> None:
     """Fetch real-world updates and enqueue new ones for the worker. Run it from a cron."""
+    from dash import telemetry
     from dash.sources.common import Source
+
+    telemetry.setup("dash-scrape")
 
     try:
         sources = [Source.parse(spec) for spec in specs]
@@ -148,6 +151,7 @@ async def _worker() -> None:
     from pydantic_ai import UsageLimits
     from pydantic_ai.toolsets import AbstractToolset
 
+    from dash import telemetry
     from dash.agent import Engine, build_agent, build_model, mcp
     from dash.agent.classifier import LlmClassifier
     from dash.agent.deps import TurnDeps
@@ -190,6 +194,7 @@ async def _worker() -> None:
     from dash.worker import Worker
     from dash.workflows.db import WorkflowStore
 
+    telemetry.setup("dash-worker")
     settings = Settings.from_env()
     if settings.wiki_enabled and not settings.sandbox_host:
         raise click.UsageError("WIKI=on needs SANDBOX_HOST.")
