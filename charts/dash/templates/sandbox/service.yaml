@@ -11,6 +11,11 @@ spec:
     - name: ssh
       port: 2222
       targetPort: ssh
+    {{- if .Values.networkPolicies.enabled }}
+    - name: files
+      port: {{ .Values.sandbox.files.port }}
+      targetPort: files
+    {{- end }}
     {{- if .Values.sandbox.serena.enabled }}
     - name: serena
       port: {{ .Values.sandbox.serena.port }}

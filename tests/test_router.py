@@ -1,13 +1,15 @@
 import pytest
 
-from dash.queue import CHAT, RESUME, REVIEW, UPDATE, Job
+from dash.queue import ARTIFACT_WRITE, CHAT, DREAM, RESUME, REVIEW, UPDATE, Job
 from dash.router import Action, RoutedBy, route
 
 
 @pytest.mark.parametrize(
     ("kind", "action"),
     [
+        (ARTIFACT_WRITE, Action.ARTIFACT_WRITE),
         (CHAT, Action.CHAT),
+        (DREAM, Action.DREAM),
         (RESUME, Action.RESUME),
         (REVIEW, Action.REVIEW),
     ],

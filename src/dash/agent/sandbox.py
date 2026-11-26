@@ -6,7 +6,8 @@ import re
 import shlex
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Protocol
 
 from pydantic import BaseModel
 
@@ -22,6 +23,72 @@ EXPORT_GITHUB_TOKEN = (
     f"[ -r {GITHUB_TOKEN_PATH} ] && "
     f'export GITHUB_TOKEN="$(cat {GITHUB_TOKEN_PATH})" GH_TOKEN="$(cat {GITHUB_TOKEN_PATH})"; '
 )
+READ_FILE_SCRIPT = (
+    "import os, sys; "
+    "rel, limit = sys.argv[1], int(sys.argv[2]); "
+    "base = os.path.realpath('.'); "
+    "target = os.path.realpath(rel); "
+    "sys.exit('Path escapes workspace.') if os.path.commonpath([base, target]) != base else None; "
+    "sys.exit('File not found.') if not os.path.isfile(target) else None; "
+    "size = os.path.getsize(target); "
+    "sys.exit(f'File is too large ({size} bytes; limit {limit}).') if size > limit else None; "
+    "raw = open(target, 'rb').read(); "
+    "sys.exit('Binary files cannot be read as UTF-8 text.') if b'\\x00' in raw else None; "
+    "sys.stdout.write(raw.decode('utf-8'))"
+)
+WRITE_FILE_SCRIPT = (
+    "import os, sys; "
+    "rel, limit = sys.argv[1], int(sys.argv[2]); "
+    "base = os.path.realpath('.'); "
+    "target = os.path.realpath(os.path.join(base, rel)); "
+    "sys.exit('Path escapes workspace.') if os.path.commonpath([base, target]) != base else None; "
+    "data = sys.stdin.buffer.read(limit + 1); "
+    "sys.exit(f'File is too large (limit {limit} bytes).') if len(data) > limit else None; "
+    "os.makedirs(os.path.dirname(target), exist_ok=True); "
+    "tmp = target + f'.tmp.{os.getpid()}'; "
+    "open(tmp, 'wb').write(data); "
+    "os.replace(tmp, target)"
+)
+
+
+class SandboxReadError(RuntimeError):
+    """Raised when a sandbox workspace file cannot be read safely."""
+
+
+class SandboxWriteError(RuntimeError):
+    """Raised when a sandbox workspace file cannot be written safely."""
+
+
+class SandboxIO(Protocol):
+    """Runs commands and transfers raw file bytes with a sandbox session."""
+
+    async def run(self, command: str, *, session: str, profile: Profile) -> "CommandResult": ...
+
+    async def run_raw(
+        self, command: str, *, session: str, profile: Profile, stdin: bytes | None = None
+    ) -> tuple[int, bytes, bytes]: ...
+
+    async def write_file(
+        self, path: str, data: bytes, *, session: str, profile: Profile, max_bytes: int
+    ) -> None: ...
+
+
+def normalize_workspace_path(raw: str) -> str:
+    """Return a clean relative POSIX path inside the workspace, or raise SandboxReadError."""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise SandboxReadError("Path cannot be empty.")
+    if "\x00" in cleaned or "\\" in cleaned:
+        raise SandboxReadError("Path contains unsupported characters.")
+    if cleaned.startswith(("/", "~")):
+        raise SandboxReadError("Path must be relative to the session workspace.")
+    posix = PurePosixPath(cleaned)
+    if any(part == ".." for part in posix.parts):
+        raise SandboxReadError("Path cannot contain '..'.")
+    normalized = posix.as_posix()
+    if normalized in ("", "."):
+        raise SandboxReadError("Path must name a file inside the workspace.")
+    return normalized
 
 
 class CommandResult(BaseModel):
@@ -105,3 +172,59 @@ class Sandbox:
             output_cut=len(text) > OUTPUT_CHARS,
             timed_out=code == 137,
         )
+
+    async def run_raw(
+        self, command: str, *, session: str, profile: Profile, stdin: bytes | None = None
+    ) -> tuple[int, bytes, bytes]:
+        """Run a command with optional stdin and return uncapped `(exit_code, stdout, stderr)`."""
+        process = await asyncio.create_subprocess_exec(
+            *self.argv(command, session, profile),
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(stdin),
+                SETUP_TIMEOUT_SECONDS + TIMEOUT_SECONDS + CONNECT_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as ex:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            raise SandboxReadError("Sandbox command timed out.") from ex
+        code = process.returncode if process.returncode is not None else 1
+        return code, stdout, stderr
+
+    async def read_file(self, path: str, *, session: str, profile: Profile, max_bytes: int) -> str:
+        """Read a UTF-8 text file from the session workspace up to `max_bytes`."""
+        rel = normalize_workspace_path(path)
+        command = (
+            f"python3 -c {shlex.quote(READ_FILE_SCRIPT)} "
+            f"{shlex.quote(rel)} {shlex.quote(str(max_bytes))}"
+        )
+        code, stdout, stderr = await self.run_raw(command, session=session, profile=profile)
+        if code != 0:
+            reason = stderr.decode(errors="replace").strip() or "Could not read workspace file."
+            raise SandboxReadError(GITHUB_TOKEN.sub(MASK, reason))
+        if len(stdout) > max_bytes:
+            raise SandboxReadError(f"File exceeds the {max_bytes}-byte limit.")
+        return GITHUB_TOKEN.sub(MASK, stdout.decode("utf-8"))
+
+    async def write_file(
+        self, path: str, data: bytes, *, session: str, profile: Profile, max_bytes: int
+    ) -> None:
+        """Stream raw bytes over ssh stdin into a relative path in the session workspace."""
+        rel = normalize_workspace_path(path)
+        if len(data) > max_bytes:
+            raise SandboxWriteError(f"File exceeds the {max_bytes}-byte limit.")
+        command = (
+            f"python3 -c {shlex.quote(WRITE_FILE_SCRIPT)} "
+            f"{shlex.quote(rel)} {shlex.quote(str(max_bytes))}"
+        )
+        code, _stdout, stderr = await self.run_raw(
+            command, session=session, profile=profile, stdin=data
+        )
+        if code != 0:
+            reason = stderr.decode(errors="replace").strip() or "Could not write workspace file."
+            raise SandboxWriteError(GITHUB_TOKEN.sub(MASK, reason))

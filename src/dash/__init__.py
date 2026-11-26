@@ -42,6 +42,21 @@ def serve(*, host: str, port: int) -> None:
 
 @main.command()
 @click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    help="Address to bind. Use 0.0.0.0 only inside the sandbox pod.",
+)
+@click.option("--port", default=8001, show_default=True, help="Port to bind.")
+def files(*, host: str, port: int) -> None:
+    """Run the read-only git files service over bare hub repositories."""
+    uvicorn.run(
+        "dash.files.service:create_files_production_app", factory=True, host=host, port=port
+    )
+
+
+@main.command()
+@click.option(
     "--source",
     "-s",
     "specs",
@@ -63,7 +78,6 @@ def scrape(*, specs: tuple[str, ...], dry_run: bool) -> None:
         raise click.UsageError(
             "No sources: pass --source, set SCRAPE_SOURCES, or set DATABASE_URL."
         )
-    # DATABASE_URL is optional here: without it, only the --source list runs.
     redis_url = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
     sources, report = asyncio.run(_scrape(sources, redis_url, database_url, dry_run=dry_run))
     for item in report.enqueued:
@@ -75,7 +89,6 @@ def scrape(*, specs: tuple[str, ...], dry_run: bool) -> None:
         f"{len(report.failed)} failed",
         err=True,
     )
-    # Only fail the cron run when nothing worked, so one flaky site doesn't page anyone.
     if report.failed and len(report.failed) == len(sources):
         raise SystemExit(1)
 
@@ -105,6 +118,24 @@ async def _scrape(
 
 
 @main.command()
+def dream() -> None:
+    """Queue a job that folds recent conversations into the wiki. Run it from a cron."""
+    queued = asyncio.run(_dream(os.environ.get("REDIS_URL", "redis://localhost:6379/0")))
+    click.echo(f"queued dream {queued}" if queued else "a dream is already queued")
+
+
+async def _dream(redis_url: str) -> str | None:
+    """Return the id of the queued dream job, or None if one is already waiting."""
+    from dash.queue import Queue
+
+    queue = Queue.from_url(redis_url)
+    try:
+        return await queue.enqueue_dream()
+    finally:
+        await queue.close()
+
+
+@main.command()
 def worker() -> None:
     """Consume the job queue and answer with the agent."""
     asyncio.run(_worker())
@@ -120,12 +151,27 @@ async def _worker() -> None:
     from dash.agent import Engine, build_agent, build_model, mcp
     from dash.agent.classifier import LlmClassifier
     from dash.agent.deps import TurnDeps
+    from dash.agent.hubs import Workspaces
     from dash.agent.policy import ToolPolicy
     from dash.agent.sandbox import Sandbox, private_key_copy
-    from dash.agent.tools import inbox_tools, memory_tools, sandbox_tools, source_tools, web_tools
+    from dash.agent.tools import (
+        artifact_tools,
+        hub_tools,
+        inbox_tools,
+        memory_tools,
+        sandbox_tools,
+        source_tools,
+        web_tools,
+        wiki_tools,
+    )
     from dash.agent.web import Fetcher
     from dash.agent.workspace import parse_profiles
+    from dash.artifacts.db import ArtifactStore
+    from dash.artifacts.git import ArtifactWriter
+    from dash.artifacts.service import ArtifactService
+    from dash.catalog import Catalog
     from dash.db import Store
+    from dash.files.client import FilesClient
     from dash.github.db import GitHubStore
     from dash.github.review import GitHubReviewer
     from dash.inbox.db import InboxStore
@@ -133,9 +179,15 @@ async def _worker() -> None:
     from dash.model_catalog import ModelCatalog
     from dash.queue import Queue
     from dash.sources.db import SourceStore
+    from dash.wiki import Wiki, with_wiki
     from dash.worker import Worker
 
     settings = Settings.from_env()
+    if settings.wiki_enabled and not settings.sandbox_host:
+        raise click.UsageError("WIKI=on needs SANDBOX_HOST.")
+    catalog = Catalog.parse(settings.workspace_catalog)
+    if not catalog.empty and not settings.sandbox_host:
+        raise click.UsageError("WORKSPACE_CATALOG needs SANDBOX_HOST.")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -149,24 +201,46 @@ async def _worker() -> None:
     classifier = LlmClassifier(f"bedrock:{settings.extract_model}", settings.agent_auto_timeout)
     servers = [mcp.ServerTools.connect(s) for s in mcp.parse(settings.agent_mcp_servers)]
     queue = Queue.from_url(settings.redis_url)
+    files_client = (
+        FilesClient(settings.files_url, max_bytes=settings.files_max_bytes)
+        if settings.files_url
+        else None
+    )
     async with (
         Store.connect(settings.database_url) as store,
         httpx.AsyncClient(timeout=20, headers={"User-Agent": "dash"}) as http,
     ):
         inbox = InboxStore(store.sessions)
+        artifact_store = ArtifactStore(store.sessions)
+        wiki = None
         sandbox = None
+        workspaces = None
+        artifact_service = None
         toolsets: list[AbstractToolset[TurnDeps]] = [
             web_tools(Fetcher(http)),
             memory_tools(store, bedrock),
-            inbox_tools(inbox),
+            inbox_tools(inbox, artifact_store),
             source_tools(SourceStore(store.sessions)),
         ]
+        profiles = parse_profiles(settings.workspace_profiles) if settings.sandbox_host else {}
         if settings.sandbox_host:
             key = private_key_copy(Path(settings.sandbox_key_path))
             sandbox = Sandbox(
                 settings.sandbox_host, settings.sandbox_port, settings.sandbox_user, key
             )
-            toolsets.append(sandbox_tools(sandbox, parse_profiles(settings.workspace_profiles)))
+            if settings.wiki_enabled:
+                profiles = with_wiki(profiles)
+                wiki = Wiki(sandbox)
+                toolsets.append(wiki_tools(wiki))
+            workspaces = Workspaces(catalog, store, sandbox, profiles)
+            if not catalog.empty:
+                toolsets.append(hub_tools(workspaces))
+            toolsets.append(sandbox_tools(sandbox, profiles, workspaces))
+            writer = ArtifactWriter(sandbox, max_bytes=settings.files_max_bytes)
+            artifact_service = ArtifactService(artifact_store, writer, files=files_client)
+            toolsets.append(
+                artifact_tools(artifact_service, profiles=profiles, workspaces=workspaces)
+            )
         agent = build_agent(
             model,
             toolsets=toolsets,
@@ -180,6 +254,11 @@ async def _worker() -> None:
             tool_calls_limit=settings.agent_tool_call_limit,
         )
         engine = Engine(agent, limits, servers=servers, policy=policy, classifier=classifier)
+        dream_engine = Engine(
+            build_agent(model, toolsets=toolsets, policy=policy, thinking=settings.agent_thinking),
+            limits,
+            policy=policy,
+        )
         try:
             await Worker(
                 store=store,
@@ -190,10 +269,16 @@ async def _worker() -> None:
                 extractor=bedrock,
                 top_k=settings.memory_top_k,
                 reviewer=GitHubReviewer(GitHubStore(store.sessions)),
+                wiki=wiki,
+                dream_agent=dream_engine if wiki else None,
+                catalog=catalog,
                 models=models,
                 allow_skip=settings.agent_allow_skip,
                 sandbox=sandbox,
+                artifacts=artifact_service,
                 turn_timeout_seconds=settings.turn_timeout_seconds,
             ).run(stop)
         finally:
+            if files_client is not None:
+                await files_client.close()
             await queue.close()

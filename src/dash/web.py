@@ -2,6 +2,7 @@ import json
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -11,14 +12,19 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from dash.catalog import Catalog, Selection
 from dash.config import Settings
 from dash.db import Conversation, Memory, Store
+from dash.files import WIKI_HUB, FileNotFoundError_
+from dash.files.api import map_files_error
+from dash.files.client import FilesBackend, FilesClient
 from dash.memory import Embedder
 from dash.model_catalog import DEFAULT_MODEL, ModelCatalog
 from dash.modes import DEFAULT_MODE, Mode
 from dash.nango import Nango
 from dash.origin import Origin
 from dash.queue import Queue
+from dash.wiki import PAGE_NAME, page_title
 
 STATIC = Path(__file__).parent / "static"
 DEFAULT_CONVERSATIONS = 50
@@ -37,9 +43,27 @@ class ModelChange(BaseModel):
     model: str
 
 
+class Workspace(BaseModel):
+    mounts: list[Selection]
+
+
 class NewMemory(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
     tags: list[str] = Field(default_factory=list[str])
+
+
+class WikiPageSummary(BaseModel):
+    chars: int
+    name: str
+    title: str
+    updated_at: datetime
+
+
+class WikiPageDetail(BaseModel):
+    content: str
+    name: str
+    title: str
+    updated_at: datetime
 
 
 def conversation_json(conversation: Conversation) -> dict[str, Any]:
@@ -72,7 +96,10 @@ def create_app(
     queue: Queue,
     embedder: Embedder,
     nango: Nango,
+    catalog: Catalog | None = None,
     models: ModelCatalog | None = None,
+    files: FilesBackend | None = None,
+    wiki_enabled: bool = False,
     public: dict[str, str] | None = None,
     routers: Sequence[APIRouter] = (),
     allow_skip: bool = True,
@@ -91,6 +118,12 @@ def create_app(
     @app.get("/data")
     @app.get("/live")
     @app.get("/inbox")
+    @app.get("/wiki")
+    @app.get("/wiki/{name}")
+    @app.get("/artifacts")
+    @app.get("/artifacts/{artifact_id}")
+    @app.get("/files")
+    @app.get("/files/{hub}")
     async def index() -> FileResponse:
         return FileResponse(STATIC / "index.html")
 
@@ -163,6 +196,29 @@ def create_app(
     async def delete_conversation(conversation_id: uuid.UUID) -> None:
         if not await store.delete_conversation(conversation_id):
             raise HTTPException(404, "No such conversation.")
+
+    @app.get("/api/workspace")
+    async def workspace_catalog() -> dict[str, Any]:
+        return (catalog or Catalog()).model_dump()
+
+    @app.get("/api/conversations/{conversation_id}/workspace")
+    async def workspace(conversation_id: uuid.UUID) -> dict[str, Any]:
+        if await store.conversation(conversation_id) is None:
+            raise HTTPException(404, "No such conversation.")
+        rows = await store.workspace_mounts(conversation_id)
+        return {"mounts": [{"kind": m.kind, "name": m.name, "mode": m.mode} for m in rows]}
+
+    @app.put("/api/conversations/{conversation_id}/workspace")
+    async def set_workspace(conversation_id: uuid.UUID, body: Workspace) -> dict[str, Any]:
+        if await store.conversation(conversation_id) is None:
+            raise HTTPException(404, "No such conversation.")
+        unknown = [m.name for m in body.mounts if not (catalog or Catalog()).holds(m)]
+        if unknown:
+            raise HTTPException(422, f"Not in the catalog: {', '.join(unknown)}.")
+        await store.set_workspace_mounts(
+            conversation_id, [(m.kind, m.name, m.mode) for m in body.mounts]
+        )
+        return body.model_dump()
 
     @app.get("/api/conversations/{conversation_id}/messages")
     async def messages(conversation_id: uuid.UUID) -> list[dict[str, Any]]:
@@ -241,6 +297,48 @@ def create_app(
         if not await store.delete_memory(memory_id):
             raise HTTPException(404, "No such memory.")
 
+    @app.get("/api/wiki")
+    async def wiki_pages() -> list[WikiPageSummary]:
+        if not wiki_enabled:
+            return []
+        if files is None:
+            raise HTTPException(503, "The files service is not configured.")
+        try:
+            entries = await files.wiki_summary()
+        except Exception as ex:
+            raise map_files_error(ex) from ex
+        return [
+            WikiPageSummary(
+                chars=entry.chars,
+                name=entry.name,
+                title=entry.title,
+                updated_at=entry.updated_at,
+            )
+            for entry in entries
+        ]
+
+    @app.get("/api/wiki/{name}")
+    async def wiki_page(name: str) -> WikiPageDetail:
+        if not wiki_enabled or not PAGE_NAME.fullmatch(name):
+            raise HTTPException(404, "No such wiki page.")
+        if files is None:
+            raise HTTPException(503, "The files service is not configured.")
+        filename = f"{name}.md"
+        try:
+            raw = await files.raw(WIKI_HUB, filename)
+            history = await files.log(WIKI_HUB, filename, limit=1)
+        except FileNotFoundError_ as ex:
+            raise HTTPException(404, "No such wiki page.") from ex
+        except Exception as ex:
+            raise map_files_error(ex) from ex
+        text = raw.content.decode("utf-8", errors="replace")
+        return WikiPageDetail(
+            content=text,
+            name=name,
+            title=page_title(name, text),
+            updated_at=history[0].time,
+        )
+
     @asynccontextmanager
     async def nango_errors() -> AsyncGenerator[None]:
         if not nango.enabled:
@@ -276,7 +374,10 @@ def create_app(
 
 
 def create_production_app() -> FastAPI:
-    """uvicorn factory: wires real Postgres, Redis, Bedrock and Nango from the environment."""
+    """uvicorn factory: wires real Postgres, Redis, Bedrock, Nango and the files sidecar."""
+    from dash.artifacts.api import create_router as create_artifacts_router
+    from dash.artifacts.db import ArtifactStore
+    from dash.files.api import create_router as create_files_router
     from dash.github import GitHubApi, GitHubStore, create_router
     from dash.inbox.api import create_router as create_inbox_router
     from dash.inbox.db import InboxStore
@@ -289,11 +390,19 @@ def create_production_app() -> FastAPI:
     store = Store.from_url(settings.database_url)
     queue = Queue.from_url(settings.redis_url)
     nango = Nango(settings.nango_url, settings.nango_secret_key)
+    catalog = Catalog.parse(settings.workspace_catalog)
     models = ModelCatalog.parse(settings.agent_models)
+    files = (
+        FilesClient(settings.files_url, max_bytes=settings.files_max_bytes)
+        if settings.files_url
+        else None
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
         yield
+        if files is not None:
+            await files.close()
         await store.close()
         await queue.close()
         await nango.close()
@@ -303,7 +412,10 @@ def create_production_app() -> FastAPI:
         queue=queue,
         embedder=Bedrock(settings.embed_model, settings.extract_model),
         nango=nango,
+        catalog=catalog,
         models=models,
+        files=files,
+        wiki_enabled=settings.wiki_enabled,
         allow_skip=settings.agent_allow_skip,
         public={
             "nango_host": settings.nango_public_url or settings.nango_url,
@@ -320,6 +432,8 @@ def create_production_app() -> FastAPI:
             ),
             create_webhook_router(store=store, queue=queue, secret=settings.webhook_secret),
             create_inbox_router(store=InboxStore(store.sessions), queue=queue),
+            create_files_router(files=files, max_bytes=settings.files_max_bytes),
+            create_artifacts_router(store=ArtifactStore(store.sessions), files=files, queue=queue),
         ],
         lifespan=lifespan,
     )

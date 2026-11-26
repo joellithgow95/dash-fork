@@ -9,12 +9,14 @@ there and the API replays it to the browser over SSE, so a page reload mid-reply
 picks up from the start.
 """
 
+import asyncio
 import contextlib
 import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol, cast
 
 from redis.asyncio import Redis
@@ -38,6 +40,12 @@ CHAT = "chat"
 UPDATE = "update"
 REVIEW = "review"
 RESUME = "resume"
+DREAM = "dream"
+ARTIFACT_WRITE = "artifact_write"
+DREAM_QUEUED = "dash:dream:queued"
+DREAM_LAST = "dash:dream:last"
+DREAM_QUEUED_SECONDS = 3600
+ARTIFACT_WRITE_WAIT_SECONDS = 30.0
 
 
 def events_key(job_id: str) -> str:
@@ -137,6 +145,43 @@ class Queue:
     async def resume_job(self, turn_job_id: str) -> str | None:
         """Return the id of the job that continues the given turn, if one was queued."""
         return cast("str | None", await self.redis.get(resumed_key(turn_job_id)))
+
+    async def enqueue_dream(self) -> str | None:
+        """Queue a dream job. Return None if one is already waiting or running."""
+        job_id = uuid.uuid4().hex
+        if not await self.redis.set(DREAM_QUEUED, job_id, nx=True, ex=DREAM_QUEUED_SECONDS):
+            return None
+        await self.redis.xadd(JOBS, {"job_id": job_id, "kind": DREAM})
+        return job_id
+
+    async def dream_since(self) -> datetime | None:
+        """Return when the last dream finished, if one has."""
+        value = cast("str | None", await self.redis.get(DREAM_LAST))
+        return datetime.fromisoformat(value) if value else None
+
+    async def finish_dream(self, when: datetime | None) -> None:
+        """Allow the next dream, and record `when` as the time its conversations were read up to."""
+        if when is not None:
+            await self.redis.set(DREAM_LAST, when.isoformat())
+        await self.redis.delete(DREAM_QUEUED)
+
+    async def enqueue_artifact_write(self, payload: dict[str, Any]) -> str:
+        """Queue an artifact write job on the shared job stream and return its id."""
+        job_id = uuid.uuid4().hex
+        await self.redis.xadd(
+            JOBS, {"job_id": job_id, "kind": ARTIFACT_WRITE, "data": json.dumps(payload)}
+        )
+        return job_id
+
+    async def wait_for_job(
+        self, job_id: str, wait_seconds: float = ARTIFACT_WRITE_WAIT_SECONDS
+    ) -> dict[str, Any]:
+        """Wait for the given job's ending event (`done` or `error`), or raise TimeoutError."""
+        async with asyncio.timeout(wait_seconds):
+            async for event in self.events(job_id, block_ms=500):
+                if event["kind"] in ENDING_EVENTS:
+                    return event
+        raise TimeoutError(f"Job {job_id} did not finish.")
 
     async def seen(self, item: Keyed) -> bool:
         return bool(await self.redis.exists(seen_key(item)))

@@ -22,14 +22,20 @@ data:
   {{- end }}
   AGENT_MCP_SERVERS: {{ $servers | toJson | quote }}
   AGENT_WEB_SEARCH: {{ ternary "on" "off" .Values.agent.webSearch | quote }}
+  WIKI: {{ ternary "on" "off" .Values.wiki.enabled | quote }}
   {{- $sources := .Values.scrape.sources }}
   {{- if .Values.upstream.feed.enabled }}
   {{- $sources = append $sources (printf "atom:%s" .Values.upstream.feed.url) }}
   {{- end }}
   SCRAPE_SOURCES: {{ ternary (join " " $sources) "" .Values.scrape.enabled | quote }}
+  WORKSPACE_CATALOG: {{ .Values.workspace.catalog | toJson | quote }}
   WORKSPACE_PROFILES: {{ .Values.sandbox.profiles | toJson | quote }}
+  FILES_MAX_BYTES: {{ .Values.sandbox.files.maxBytes | int | quote }}
   {{- if .Values.sandbox.deploy }}
   SANDBOX_HOST: dash-sandbox
+  {{- if .Values.networkPolicies.enabled }}
+  FILES_URL: {{ printf "http://dash-sandbox:%v" .Values.sandbox.files.port | quote }}
+  {{- end }}
   {{- end }}
   NANGO_URL: {{ include "dash.nangoUrl" . }}
   NANGO_PUBLIC_URL: {{ include "dash.nangoPublicUrl" . }}

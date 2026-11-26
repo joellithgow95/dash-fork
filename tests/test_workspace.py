@@ -9,6 +9,7 @@ from dash.agent.workspace import (
     DEFAULT_PROFILE,
     Mount,
     Profile,
+    Roots,
     parse_profiles,
     session_dir,
     setup_script,
@@ -142,7 +143,8 @@ def test_a_git_mount_clones_once(tmp_path: Path) -> None:
     mount = Mount.model_validate(
         {"kind": "git", "source": "acme/app", "ref": "main", "path": "repos/app", "mode": "ro"}
     )
-    script = setup_script(SESSION, Profile(mounts=[mount]), sessions_root=str(tmp_path / "s"))
+    roots = Roots(mirrors=str(tmp_path / "mirrors"), sessions=str(tmp_path / "s"))
+    script = setup_script(SESSION, Profile(mounts=[mount]), roots)
 
     local = script.replace("https://github.com/acme/app", str(origin))
     assert local != script

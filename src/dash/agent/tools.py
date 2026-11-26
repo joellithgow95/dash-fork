@@ -1,4 +1,4 @@
-"""The agent's own tools: sandbox commands, web pages, memories, inbox messages and sources."""
+"""The agent's own tools: sandbox, hubs, wiki, web, memories, inbox, sources and artifacts."""
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -17,11 +17,30 @@ from pydantic_ai import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
 from dash.agent.deps import TurnDeps
+from dash.agent.hubs import Workspaces
 from dash.agent.policy import READ_ONLY
 from dash.agent.sandbox import CommandResult, Sandbox
 from dash.agent.web import Fetcher, RefusedError
 from dash.agent.workspace import Profile
+from dash.artifacts import (
+    ARTIFACT_ID,
+    MAX_CONTENT_CHARS,
+    MAX_LANGUAGE_CHARS,
+    MAX_SUMMARY_CHARS,
+    ArtifactKind,
+)
+from dash.artifacts import MAX_TITLE_CHARS as MAX_ARTIFACT_TITLE_CHARS
+from dash.artifacts.db import ArtifactStore
+from dash.artifacts.git import ArtifactGitError
+from dash.artifacts.models import (
+    ArtifactDetail,
+    ArtifactEdit,
+    ArtifactSummary,
+    PatchError,
+)
+from dash.artifacts.service import ArtifactService
 from dash.db import Store
+from dash.files import FilesError
 from dash.inbox import MESSAGE
 from dash.inbox.db import InboxStore
 from dash.memory import DUPLICATE_DISTANCE, Embedder
@@ -39,6 +58,7 @@ from dash.sources.db import (
     decode_cursor,
     encode_cursor,
 )
+from dash.wiki import Wiki
 
 BAD_CURSOR = "Bad cursor. Call list_sources again without a cursor."
 MEMORY_RESULTS = 8
@@ -101,7 +121,9 @@ def refusal(ex: ValidationError) -> str:
     )
 
 
-def sandbox_tools(sandbox: Sandbox, profiles: Mapping[str, Profile]) -> FunctionToolset[TurnDeps]:
+def sandbox_tools(
+    sandbox: Sandbox, profiles: Mapping[str, Profile], workspaces: Workspaces | None = None
+) -> FunctionToolset[TurnDeps]:
     """Return the `run_command` tool for the given sandbox and workspace profiles."""
     tools = FunctionToolset[TurnDeps]()
 
@@ -111,7 +133,10 @@ def sandbox_tools(sandbox: Sandbox, profiles: Mapping[str, Profile]) -> Function
 
         The sandbox has git, gh, python3, ripgrep and fd. Commands stop after 90 seconds.
         """
-        profile = profiles.get(ctx.deps.profile, Profile())
+        if workspaces is None:
+            profile = profiles.get(ctx.deps.profile, Profile())
+        else:
+            profile = await workspaces.profile(ctx.deps.profile, ctx.deps.conversation_id)
         return await sandbox.run(command, session=str(ctx.deps.conversation_id), profile=profile)
 
     return tools
@@ -157,7 +182,50 @@ def memory_tools(store: Store, embedder: Embedder) -> FunctionToolset[TurnDeps]:
     return tools
 
 
-def inbox_tools(inbox: InboxStore) -> FunctionToolset[TurnDeps]:
+def hub_tools(workspaces: Workspaces) -> FunctionToolset[TurnDeps]:
+    """Return the `mount_hub`, `mount_repo` and `publish_hub` tools."""
+    tools = FunctionToolset[TurnDeps]()
+
+    @tools.tool
+    async def mount_hub(ctx: RunContext[TurnDeps], name: str, writable: bool = False) -> str:
+        """Load a hub of notes into your workspace at hubs/<name>, read-only unless writable."""
+        return await workspaces.mount_hub(ctx.deps.conversation_id, name, writable=writable)
+
+    @tools.tool
+    async def mount_repo(ctx: RunContext[TurnDeps], source: str) -> str:
+        """Load a repository, given as owner/repo, read-only into your workspace at repos/<name>."""
+        return await workspaces.mount_repo(ctx.deps.conversation_id, source)
+
+    @tools.tool
+    async def publish_hub(
+        ctx: RunContext[TurnDeps], name: str, summary: Annotated[str, Field(max_length=200)]
+    ) -> str:
+        """Merge your changes to a writable hub back into it, with the summary as the message."""
+        return await workspaces.publish_hub(ctx.deps.conversation_id, name, summary)
+
+    return tools
+
+
+def wiki_tools(wiki: Wiki) -> FunctionToolset[TurnDeps]:
+    """Return the `read_wiki` and `search_wiki` tools."""
+    tools = FunctionToolset[TurnDeps]()
+
+    @tools.tool(metadata=READ_ONLY)
+    async def read_wiki(ctx: RunContext[TurnDeps], page: str = "_index") -> str:
+        """Return a page of your notes about the person by name. With no name, return the index."""
+        return await wiki.read(page, session=str(ctx.deps.conversation_id))
+
+    @tools.tool(metadata=READ_ONLY)
+    async def search_wiki(ctx: RunContext[TurnDeps], text: str) -> str:
+        """Return the lines of your notes that contain the text, each with its page name."""
+        return await wiki.search(text, session=str(ctx.deps.conversation_id))
+
+    return tools
+
+
+def inbox_tools(
+    inbox: InboxStore, artifacts: ArtifactStore | None = None
+) -> FunctionToolset[TurnDeps]:
     """Return the `leave_message` tool."""
     tools = FunctionToolset[TurnDeps]()
 
@@ -167,17 +235,24 @@ def inbox_tools(inbox: InboxStore) -> FunctionToolset[TurnDeps]:
         title: Annotated[str, Field(min_length=1, max_length=120)],
         body: Annotated[str, Field(max_length=4000)],
         sources: Annotated[list[str], Field(max_length=10)] | None = None,
+        artifact_id: str | None = None,
     ) -> str:
-        """Leave the person a note in their inbox, to read later. It needs no answer.
-
-        Use it for something worth keeping that should outlive this chat, with the URLs it
-        came from as sources.
-        """
+        """Leave the person a note in their inbox, to read later. It needs no answer."""
+        data: dict[str, Any] = {"sources": sources or []}
+        if artifact_id is not None:
+            if artifacts is None or not ARTIFACT_ID.fullmatch(artifact_id):
+                return f"Refused: artifact {artifact_id} does not exist."
+            artifact = await artifacts.get(artifact_id)
+            if artifact is None:
+                return f"Refused: artifact {artifact_id} does not exist."
+            data["artifact_id"] = artifact.id
+            data["artifact_title"] = artifact.title
+            data["artifact_kind"] = artifact.kind
         item = await inbox.add(
             kind=MESSAGE,
             title=title,
             body=body,
-            data={"sources": sources or []},
+            data=data,
             conversation_id=ctx.deps.conversation_id,
             job_id=ctx.deps.job_id,
         )
@@ -198,11 +273,7 @@ def source_tools(sources: SourceStore) -> FunctionToolset[TurnDeps]:
         limit: Annotated[int, Field(ge=1, le=SOURCE_LIMIT_MAX)] = SOURCE_LIMIT_DEFAULT,
         cursor: str | None = None,
     ) -> SourcePage | str:
-        """List the sources dash checks, by id, with the total that match and a cursor for more.
-
-        Filter by kind, by enabled, or by text in the target. When the result has a next_cursor,
-        pass it back unchanged as cursor to get the next page.
-        """
+        """List the sources dash checks, by id, with the total that match and a cursor for more."""
         try:
             after_id = 0 if cursor is None else decode_cursor(cursor)
         except BadCursorError:
@@ -220,10 +291,7 @@ def source_tools(sources: SourceStore) -> FunctionToolset[TurnDeps]:
     async def add_source(
         kind: str, target: str, every_minutes: int = DEFAULT_MINUTES
     ) -> SourceRow | str:
-        """Start checking a source on a schedule, or re-enable and retime one that exists.
-
-        A person approves first. A web source needs an http or https URL as its target.
-        """
+        """Start checking a source on a schedule, or re-enable and retime one that exists."""
         try:
             body = NewSource(kind=kind, target=target, every_minutes=every_minutes)
         except ValidationError as ex:
@@ -238,10 +306,7 @@ def source_tools(sources: SourceStore) -> FunctionToolset[TurnDeps]:
     async def change_source(
         id: int, enabled: bool | None = None, every_minutes: int | None = None
     ) -> SourceRow | str:
-        """Pause or resume a source, or change how often it is checked. It cannot delete one.
-
-        A person approves first.
-        """
+        """Pause or resume a source, or change how often it is checked. It cannot delete one."""
         try:
             change = SourceChange(enabled=enabled, every_minutes=every_minutes)
         except ValidationError as ex:
@@ -252,5 +317,167 @@ def source_tools(sources: SourceStore) -> FunctionToolset[TurnDeps]:
             if row is None
             else SourceRow.model_validate(row)
         )
+
+    return tools
+
+
+def artifact_tools(
+    service: ArtifactService,
+    *,
+    profiles: Mapping[str, Profile] | None = None,
+    workspaces: Workspaces | None = None,
+) -> FunctionToolset[TurnDeps]:
+    """Return the git-backed artifact tools: list, read, create and update."""
+    tools = FunctionToolset[TurnDeps]()
+
+    async def session_profile(ctx: RunContext[TurnDeps]) -> Profile:
+        if workspaces is not None:
+            return await workspaces.profile(ctx.deps.profile, ctx.deps.conversation_id)
+        return (profiles or {}).get(ctx.deps.profile, Profile())
+
+    @tools.tool(metadata=READ_ONLY)
+    async def list_artifacts(
+        ctx: RunContext[TurnDeps],
+        conversation_only: bool = True,
+        query: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=50)] = 20,
+    ) -> list[ArtifactSummary]:
+        """List stored artifacts by id, title, kind, path and current version."""
+        rows = await service.store.list(
+            conversation_id=ctx.deps.conversation_id if conversation_only else None,
+            query=query,
+            limit=limit,
+        )
+        return [ArtifactSummary.from_row(row) for row in rows]
+
+    @tools.tool_plain(metadata=READ_ONLY)
+    async def read_artifact(
+        id: str, version: Annotated[int | None, Field(ge=1)] = None
+    ) -> ArtifactDetail | str:
+        """Return an artifact's metadata, version history and content."""
+        if not ARTIFACT_ID.fullmatch(id):
+            return f"Refused: no artifact with id {id}."
+        row = await service.store.get(id)
+        if row is None:
+            return f"Refused: artifact {id} does not exist."
+        try:
+            detail = await service.read_detail(row, version)
+        except FilesError as ex:
+            return f"Refused: {ex}"
+        if detail is None:
+            return f"Refused: artifact {id} (version {version or 'latest'}) does not exist."
+        return detail
+
+    @tools.tool(metadata=READ_ONLY)
+    async def create_artifact(
+        ctx: RunContext[TurnDeps],
+        title: Annotated[str, Field(min_length=1, max_length=MAX_ARTIFACT_TITLE_CHARS)],
+        content: Annotated[str | None, Field(min_length=1, max_length=MAX_CONTENT_CHARS)] = None,
+        path: str | None = None,
+        kind: ArtifactKind = ArtifactKind.MARKDOWN,
+        language: Annotated[str | None, Field(max_length=MAX_LANGUAGE_CHARS)] = None,
+        summary: Annotated[str, Field(max_length=MAX_SUMMARY_CHARS)] = "",
+    ) -> ArtifactSummary | ArtifactDetail | str:
+        """Create a new versioned artifact in the `artifacts` hub from inline text or a file."""
+        if (content is None) == (path is None):
+            return "Refused: pass exactly one of content or path."
+        cleaned_title = title.strip()
+        if not cleaned_title:
+            return "Refused: title cannot be blank."
+        try:
+            if path is not None:
+                row, _rev, version = await service.create_from_workspace(
+                    title=cleaned_title,
+                    session=str(ctx.deps.conversation_id),
+                    profile=await session_profile(ctx),
+                    workspace_path=path,
+                    summary=summary.strip(),
+                    conversation_id=ctx.deps.conversation_id,
+                )
+            else:
+                row, _rev, version = await service.create_inline(
+                    title=cleaned_title,
+                    content=content or "",
+                    kind=kind,
+                    language=language.strip() if language else None,
+                    summary=summary.strip(),
+                    conversation_id=ctx.deps.conversation_id,
+                )
+        except (ArtifactGitError, FilesError, ValueError) as ex:
+            return f"Refused: {ex}"
+        await ctx.deps.emit(
+            "artifact",
+            action="created",
+            artifact_kind=row.kind,
+            id=row.id,
+            title=row.title,
+            version=version,
+        )
+        detail = await service.read_detail(row)
+        return detail if detail is not None else ArtifactSummary.from_row(row)
+
+    @tools.tool(metadata=READ_ONLY)
+    async def update_artifact(
+        ctx: RunContext[TurnDeps],
+        id: str,
+        content: Annotated[str | None, Field(min_length=1, max_length=MAX_CONTENT_CHARS)] = None,
+        path: str | None = None,
+        edits: list[ArtifactEdit] | None = None,
+        title: Annotated[
+            str | None, Field(min_length=1, max_length=MAX_ARTIFACT_TITLE_CHARS)
+        ] = None,
+        summary: Annotated[str, Field(max_length=MAX_SUMMARY_CHARS)] = "",
+    ) -> ArtifactSummary | ArtifactDetail | str:
+        """Append a new version to an existing artifact using full content, a file path or edits."""
+        if not ARTIFACT_ID.fullmatch(id):
+            return f"Refused: no artifact with id {id}."
+        provided = sum(item is not None for item in (content, path, edits))
+        if provided != 1:
+            return "Refused: pass exactly one of content, path or edits."
+        cleaned_title = title.strip() if title is not None else None
+        if cleaned_title is not None and not cleaned_title:
+            return "Refused: title cannot be blank."
+        try:
+            if path is not None:
+                result = await service.update_from_workspace(
+                    id,
+                    session=str(ctx.deps.conversation_id),
+                    profile=await session_profile(ctx),
+                    workspace_path=path,
+                    summary=summary.strip(),
+                    title=cleaned_title,
+                    conversation_id=ctx.deps.conversation_id,
+                )
+            elif edits is not None:
+                result = await service.update_edits(
+                    id,
+                    edits=edits,
+                    summary=summary.strip(),
+                    title=cleaned_title,
+                    conversation_id=ctx.deps.conversation_id,
+                )
+            else:
+                result = await service.update_inline(
+                    id,
+                    content=content or "",
+                    summary=summary.strip(),
+                    title=cleaned_title,
+                    conversation_id=ctx.deps.conversation_id,
+                )
+        except (ArtifactGitError, PatchError, FilesError, ValueError) as ex:
+            return f"Refused: {ex}"
+        if result is None:
+            return f"Refused: artifact {id} does not exist."
+        row, _rev, version = result
+        await ctx.deps.emit(
+            "artifact",
+            action="updated",
+            artifact_kind=row.kind,
+            id=row.id,
+            title=row.title,
+            version=version,
+        )
+        detail = await service.read_detail(row)
+        return detail if detail is not None else ArtifactSummary.from_row(row)
 
     return tools

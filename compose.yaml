@@ -27,7 +27,10 @@ x-dash-env: &dash-env
   AGENT_MODEL: ${AGENT_MODEL:-dash-opus}
   AGENT_BASE_URL: ${AGENT_BASE_URL:-http://litellm:4000/v1}
   AGENT_API_KEY: ${AGENT_API_KEY:-${LITELLM_MASTER_KEY:-sk-local}}
+  WIKI: ${WIKI:-off}
+  WORKSPACE_CATALOG: ${WORKSPACE_CATALOG:-}
   WORKSPACE_PROFILES: ${WORKSPACE_PROFILES:-}
+  FILES_URL: http://files:8001
   NANGO_URL: http://nango:3003
   NANGO_PUBLIC_URL: http://localhost:3003
   NANGO_CONNECT_URL: http://localhost:3009
@@ -151,6 +154,18 @@ services:
       retries: 30
     depends_on:
       sandbox-seed: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  files:
+    <<: *dash
+    command: [files, --host, 0.0.0.0, --port, "8001"]
+    environment:
+      FILES_ROOT: /config/hubs
+      WORKSPACE_CATALOG: ${WORKSPACE_CATALOG:-}
+    volumes:
+      - sandbox:/config:ro
+    depends_on:
+      sandbox: { condition: service_healthy }
     restart: unless-stopped
 
   nango:

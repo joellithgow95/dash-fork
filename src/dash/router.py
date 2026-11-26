@@ -5,12 +5,13 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
-from dash.queue import CHAT, RESUME, REVIEW, UPDATE, Job
+from dash.queue import ARTIFACT_WRITE, CHAT, DREAM, RESUME, REVIEW, UPDATE, Job
 
 
 class Action(StrEnum):
     """What the worker does with a job."""
 
+    ARTIFACT_WRITE = "artifact_write"
     CHAT = "chat"
     DREAM = "dream"
     FLAG = "flag"
@@ -42,7 +43,9 @@ class Decision(BaseModel):
 Stage = Callable[[Job, Action | None], Decision | None]
 
 KIND_ACTIONS: dict[str, Action] = {
+    ARTIFACT_WRITE: Action.ARTIFACT_WRITE,
     CHAT: Action.CHAT,
+    DREAM: Action.DREAM,
     RESUME: Action.RESUME,
     REVIEW: Action.REVIEW,
 }

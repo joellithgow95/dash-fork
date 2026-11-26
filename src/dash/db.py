@@ -18,6 +18,7 @@ from sqlalchemy import (
     Integer,
     Text,
     UniqueConstraint,
+    case,
     delete,
     func,
     select,
@@ -196,6 +197,41 @@ class DataSource(Base):
     route: Mapped[str | None] = mapped_column(Text, default=None)
 
 
+class WorkspaceMount(Base):
+    """A hub or repository a conversation has loaded into its workspace."""
+
+    __tablename__ = "workspace_mounts"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    mode: Mapped[str] = mapped_column(Text, default="ro")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Artifact(Base):
+    """Metadata for a durable, git-backed artifact stored in a hub."""
+
+    __tablename__ = "artifacts"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="SET NULL"), index=True
+    )
+    title: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    language: Mapped[str | None] = mapped_column(Text, default=None)
+    current_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    hub: Mapped[str] = mapped_column(Text, default="artifacts", server_default="artifacts")
+    path: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
 def async_url(url: str) -> str:
     # Most tooling hands out postgresql:// DSNs; SQLAlchemy needs the driver named.
     return make_url(url).set(drivername="postgresql+asyncpg").render_as_string(hide_password=False)
@@ -370,6 +406,17 @@ class Store:
             )
             return rows.all()
 
+    async def memories_since(self, since: datetime, limit: int) -> Sequence[Memory]:
+        """Return up to `limit` memories added after `since`, newest first."""
+        async with self._session() as session:
+            rows = await session.scalars(
+                select(Memory)
+                .where(Memory.created_at > since)
+                .order_by(Memory.created_at.desc())
+                .limit(limit)
+            )
+            return rows.all()
+
     async def search_memories(
         self, embedding: Sequence[float], limit: int
     ) -> list[tuple[Memory, float]]:
@@ -426,3 +473,47 @@ class Store:
         async with self._session() as session, session.begin():
             result = await session.execute(delete(Memory).where(Memory.id == memory_id))
             return bool(cast("CursorResult[Any]", result).rowcount)
+
+    async def workspace_mounts(self, conversation_id: uuid.UUID) -> Sequence[WorkspaceMount]:
+        """Return the hubs and repositories the conversation has loaded, oldest first."""
+        async with self._session() as session:
+            rows = await session.scalars(
+                select(WorkspaceMount)
+                .where(WorkspaceMount.conversation_id == conversation_id)
+                .order_by(WorkspaceMount.created_at, WorkspaceMount.kind, WorkspaceMount.name)
+            )
+            return rows.all()
+
+    async def add_workspace_mount(
+        self, conversation_id: uuid.UUID, kind: str, name: str, mode: str
+    ) -> None:
+        """Load a hub or repository, keeping it writable if it already was."""
+        stmt = insert(WorkspaceMount).values(
+            conversation_id=conversation_id, kind=kind, name=name, mode=mode
+        )
+        keep = case((WorkspaceMount.mode == "rw", "rw"), else_=stmt.excluded.mode)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[
+                WorkspaceMount.conversation_id,
+                WorkspaceMount.kind,
+                WorkspaceMount.name,
+            ],
+            set_={"mode": keep},
+        )
+        async with self._session() as session, session.begin():
+            await session.execute(stmt)
+
+    async def set_workspace_mounts(
+        self, conversation_id: uuid.UUID, mounts: Sequence[tuple[str, str, str]]
+    ) -> None:
+        """Replace what the conversation has loaded with the given (kind, name, mode) tuples."""
+        rows = [
+            {"conversation_id": conversation_id, "kind": kind, "name": name, "mode": mode}
+            for kind, name, mode in {(k, n): (k, n, m) for k, n, m in mounts}.values()
+        ]
+        async with self._session() as session, session.begin():
+            await session.execute(
+                delete(WorkspaceMount).where(WorkspaceMount.conversation_id == conversation_id)
+            )
+            if rows:
+                await session.execute(insert(WorkspaceMount), rows)

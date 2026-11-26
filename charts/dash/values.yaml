@@ -68,6 +68,17 @@ agent:
   mcpServers: []
   webSearch: true
 
+# The memory wiki: markdown pages in the built-in `wiki` hub. Chat sessions get it read-only
+# at wiki/, and a nightly `dash dream` job folds recent conversations into it. Needs the sandbox.
+wiki:
+  enabled: false
+  schedule: "0 4 * * *"
+
+# Hubs and repositories a conversation can load into its workspace, at hubs/<name> and
+# repos/<name>. Needs the sandbox.
+workspace:
+  catalog: {}
+
 # The ssh sandbox the agent runs commands in. Only it holds the Nango and GitHub tokens.
 # profiles: what each kind of session gets in its own workspace, /config/workspace/sessions/<id>.
 #   {default: {github: true, mounts: [{kind: git, source: owner/repo, ref: main, path: repos/x, mode: ro}]}}
@@ -83,6 +94,14 @@ sandbox:
     limits: { cpu: "1", memory: 2Gi }
   ghVersion: "2.65.0"
   ghArch: amd64
+  # Read-only git files sidecar serving bare repos under /config/hubs to dash-api.
+  # No auth on the endpoint, so it requires networkPolicies.enabled.
+  files:
+    port: 8001
+    maxBytes: 10000000
+    resources:
+      requests: { cpu: 20m, memory: 64Mi }
+      limits: { cpu: 500m, memory: 256Mi }
   # Serena MCP sidecar: LSP code tools for the agent, reached at dash-sandbox:<port>/mcp.
   # No auth on the endpoint, so it requires networkPolicies.enabled. It sees only /config/workspace.
   # Language servers are memory-hungry; raise the limit for large repos.

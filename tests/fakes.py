@@ -14,7 +14,9 @@ from dash.agent.classifier import Classification, ToolClassifier
 from dash.agent.deps import TurnDeps
 from dash.agent.mcp import ServerTools
 from dash.agent.policy import ToolPolicy
+from dash.artifacts import DEFAULT_HUB, DEFAULT_LIMIT, ArtifactKind
 from dash.db import (
+    Artifact,
     Authorization,
     Conversation,
     DataSource,
@@ -23,6 +25,7 @@ from dash.db import (
     Message,
     TimelineEntry,
     ToolRule,
+    WorkspaceMount,
 )
 from dash.github.api import Installation, NewApp
 from dash.github.db import APP, INSTALLATION, PROVIDER
@@ -50,6 +53,7 @@ class FakeStore:
         self.timeline_rows: list[TimelineEntry] = []
         self.routes: dict[str, Action] = {}
         self.histories: dict[uuid.UUID, dict[str, Any]] = {}
+        self.mounts: list[WorkspaceMount] = []
         self._ids = itertools.count(1)
 
     async def conversations(
@@ -115,6 +119,36 @@ class FakeStore:
     async def existing_conversations(self, ids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
         return {i for i in ids if i in self.convs}
 
+    async def workspace_mounts(self, conversation_id: uuid.UUID) -> list[WorkspaceMount]:
+        return [m for m in self.mounts if m.conversation_id == conversation_id]
+
+    async def add_workspace_mount(
+        self, conversation_id: uuid.UUID, kind: str, name: str, mode: str
+    ) -> None:
+        held = next(
+            (
+                m
+                for m in self.mounts
+                if (m.conversation_id, m.kind, m.name) == (conversation_id, kind, name)
+            ),
+            None,
+        )
+        if held is None:
+            self.mounts.append(
+                WorkspaceMount(conversation_id=conversation_id, kind=kind, name=name, mode=mode)
+            )
+        elif held.mode != "rw":
+            held.mode = mode
+
+    async def set_workspace_mounts(
+        self, conversation_id: uuid.UUID, mounts: Sequence[tuple[str, str, str]]
+    ) -> None:
+        self.mounts = [m for m in self.mounts if m.conversation_id != conversation_id]
+        self.mounts += [
+            WorkspaceMount(conversation_id=conversation_id, kind=k, name=n, mode=m)
+            for k, n, m in {(k, n): (k, n, m) for k, n, m in mounts}.values()
+        ]
+
     async def messages(self, conversation_id: uuid.UUID) -> list[Message]:
         return [m for m in self.msgs if m.conversation_id == conversation_id]
 
@@ -143,6 +177,9 @@ class FakeStore:
 
     async def memories(self, limit: int = 200) -> list[Memory]:
         return self.mems[:limit]
+
+    async def memories_since(self, since: datetime, limit: int = 500) -> list[Memory]:
+        return [m for m in self.mems if m.created_at > since][:limit]
 
     async def search_memories(
         self, embedding: Sequence[float], limit: int
@@ -503,3 +540,91 @@ class FakeSourceStore:
 
     async def delete(self, source_id: int) -> bool:
         return self.rows.pop(source_id, None) is not None
+
+
+class FakeArtifactStore:
+    """In-memory metadata-only ArtifactStore."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, Artifact] = {}
+
+    async def list(
+        self,
+        *,
+        conversation_id: uuid.UUID | None = None,
+        kind: ArtifactKind | None = None,
+        query: str | None = None,
+        limit: int = DEFAULT_LIMIT,
+    ) -> list[Artifact]:
+        rows = sorted(self.rows.values(), key=lambda r: (r.updated_at, r.id), reverse=True)
+        needle = query.strip().lower() if query else ""
+        return [
+            r
+            for r in rows
+            if (conversation_id is None or r.conversation_id == conversation_id)
+            and (kind is None or r.kind == kind.value)
+            and (not needle or needle in r.title.lower() or needle in r.id.lower())
+        ][:limit]
+
+    async def get(self, artifact_id: str) -> Artifact | None:
+        return self.rows.get(artifact_id)
+
+    async def insert(
+        self,
+        *,
+        artifact_id: str,
+        title: str,
+        kind: ArtifactKind,
+        path: str,
+        hub: str = DEFAULT_HUB,
+        language: str | None = None,
+        current_version: int = 1,
+        conversation_id: uuid.UUID | None = None,
+    ) -> Artifact:
+        now = datetime.now(UTC)
+        row = Artifact(
+            conversation_id=conversation_id,
+            created_at=now,
+            current_version=current_version,
+            hub=hub,
+            id=artifact_id,
+            kind=kind.value,
+            language=language or None,
+            path=path,
+            title=title,
+            updated_at=now,
+        )
+        self.rows[artifact_id] = row
+        return row
+
+    async def touch(
+        self,
+        artifact_id: str,
+        *,
+        current_version: int,
+        title: str | None = None,
+        kind: ArtifactKind | None = None,
+        language: str | None = None,
+    ) -> Artifact | None:
+        row = self.rows.get(artifact_id)
+        if row is None:
+            return None
+        row.current_version = current_version
+        row.updated_at = datetime.now(UTC)
+        if title is not None:
+            row.title = title
+        if kind is not None:
+            row.kind = kind.value
+        if language is not None:
+            row.language = language
+        return row
+
+    async def update_title(self, artifact_id: str, title: str) -> Artifact | None:
+        row = self.rows.get(artifact_id)
+        if row is not None:
+            row.title = title
+            row.updated_at = datetime.now(UTC)
+        return row
+
+    async def delete(self, artifact_id: str) -> Artifact | None:
+        return self.rows.pop(artifact_id, None)

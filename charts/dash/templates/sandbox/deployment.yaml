@@ -193,6 +193,40 @@ spec:
             limits:
               cpu: "100m"
               memory: "64Mi"
+        {{- if .Values.networkPolicies.enabled }}
+        - name: files
+          image: {{ include "dash.image" . }}
+          imagePullPolicy: {{ .Values.dash.imagePullPolicy }}
+          args: [files, --host, "0.0.0.0", --port, {{ .Values.sandbox.files.port | quote }}]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          env:
+            - name: FILES_ROOT
+              value: /config/hubs
+            - name: FILES_MAX_BYTES
+              value: {{ .Values.sandbox.files.maxBytes | int | quote }}
+            - name: WORKSPACE_CATALOG
+              value: {{ .Values.workspace.catalog | toJson | quote }}
+          ports:
+            - name: files
+              containerPort: {{ .Values.sandbox.files.port }}
+          readinessProbe:
+            httpGet: { path: /healthz, port: files }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: files }
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /config
+              readOnly: true
+          resources: {{- toYaml .Values.sandbox.files.resources | nindent 12 }}
+        {{- end }}
         {{- with .Values.sandbox.serena }}
         {{- if .enabled }}
         {{- if not $.Values.networkPolicies.enabled }}

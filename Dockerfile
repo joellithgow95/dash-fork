@@ -56,7 +56,7 @@ FROM python:3.13.13-slim-trixie
 
 # The worker's run_command tool reaches the sandbox with the system ssh client.
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends openssh-client \
+    && apt-get install --yes --no-install-recommends openssh-client git \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system app && useradd --system --gid app --no-create-home app

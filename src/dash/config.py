@@ -5,6 +5,7 @@ from typing import Literal
 from dash.sources.common import Source
 
 DEFAULT_TURN_TIMEOUT_SECONDS = 1800
+DEFAULT_FILES_MAX_BYTES = 10_000_000
 Thinking = Literal["minimal", "low", "medium", "high", "xhigh"]
 THINKING: tuple[Thinking, ...] = ("minimal", "low", "medium", "high", "xhigh")
 
@@ -56,7 +57,11 @@ class Settings:
     sandbox_port: int
     sandbox_user: str
     sandbox_key_path: str
+    workspace_catalog: str
     workspace_profiles: str
+    wiki_enabled: bool
+    files_url: str
+    files_max_bytes: int
     nango_url: str
     nango_public_url: str
     nango_connect_url: str
@@ -90,7 +95,11 @@ class Settings:
             sandbox_port=int(_env("SANDBOX_PORT", "2222")),
             sandbox_user=_env("SANDBOX_USER", "agent"),
             sandbox_key_path=_env("SANDBOX_KEY_PATH", "/run/secrets/sandbox/id_ed25519"),
+            workspace_catalog=_env("WORKSPACE_CATALOG", ""),
             workspace_profiles=_env("WORKSPACE_PROFILES", ""),
+            wiki_enabled=_env("WIKI", "off") == "on",
+            files_url=_env("FILES_URL", "").rstrip("/"),
+            files_max_bytes=int(_env("FILES_MAX_BYTES", str(DEFAULT_FILES_MAX_BYTES))),
             nango_url=_env("NANGO_URL", "http://localhost:3003").rstrip("/"),
             nango_public_url=_env("NANGO_PUBLIC_URL", "").rstrip("/"),
             nango_connect_url=_env("NANGO_CONNECT_URL", "").rstrip("/"),

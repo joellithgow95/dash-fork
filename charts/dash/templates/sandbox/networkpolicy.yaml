@@ -14,7 +14,13 @@ spec:
             matchLabels: {{- include "dash.selectorLabels" (list . "dash-worker") | nindent 14 }}
       ports:
         - port: ssh
+        - port: files
         {{- if .Values.sandbox.serena.enabled }}
         - port: serena
         {{- end }}
+    - from:
+        - podSelector:
+            matchLabels: {{- include "dash.selectorLabels" (list . "dash-api") | nindent 14 }}
+      ports:
+        - port: files
 {{- end }}

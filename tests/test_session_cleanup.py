@@ -44,7 +44,12 @@ def run(script: str) -> subprocess.CompletedProcess[str]:
 
 def roots(tmp_path: Path) -> Roots:
     """Return sandbox roots placed under `tmp_path`."""
-    return Roots(sessions=str(tmp_path / "sessions"), shared=str(tmp_path / "shared"))
+    return Roots(
+        hubs=str(tmp_path / "hubs"),
+        mirrors=str(tmp_path / "mirrors"),
+        sessions=str(tmp_path / "sessions"),
+        shared=str(tmp_path / "shared"),
+    )
 
 
 def make_origin(tmp_path: Path) -> Path:
