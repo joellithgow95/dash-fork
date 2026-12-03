@@ -259,7 +259,7 @@ async def _worker() -> None:
                 profiles = with_wiki(profiles)
                 wiki = Wiki(sandbox)
                 toolsets.append(wiki_tools(wiki))
-            workspaces = Workspaces(catalog, store, sandbox, profiles)
+            workspaces = Workspaces(catalog, store, sandbox, profiles, hub_sync=files_client)
             if not catalog.empty:
                 toolsets.append(hub_tools(workspaces))
             toolsets.append(sandbox_tools(sandbox, profiles, workspaces))

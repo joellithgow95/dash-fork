@@ -27,6 +27,10 @@ spec:
             - |
               set -eu
               mkdir -p /config/workspace
+              {{- if .Values.sandbox.files.remoteHubs.enabled }}
+              mkdir -p /config/remote-hubs
+              chown 1000:1000 /config/remote-hubs
+              {{- end }}
               for f in /config/.bashrc /config/.bash_profile /config/.profile; do
                 cat > "$f" <<'RC'
               export NANGO_CREDENTIALS_DIR=/run/secrets/nango
@@ -198,6 +202,11 @@ spec:
           image: {{ include "dash.image" . }}
           imagePullPolicy: {{ .Values.dash.imagePullPolicy }}
           args: [files, --host, "0.0.0.0", --port, {{ .Values.sandbox.files.port | quote }}]
+          {{- if and .Values.sandbox.files.remoteHubs.enabled .Values.sandbox.files.remoteHubs.credentialsSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.sandbox.files.remoteHubs.credentialsSecret | quote }}
+          {{- end }}
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
@@ -225,6 +234,11 @@ spec:
             - name: data
               mountPath: /config
               readOnly: true
+            {{- if .Values.sandbox.files.remoteHubs.enabled }}
+            - name: data
+              mountPath: /config/remote-hubs
+              subPath: remote-hubs
+            {{- end }}
           resources: {{- toYaml .Values.sandbox.files.resources | nindent 12 }}
         {{- end }}
         {{- with .Values.sandbox.serena }}

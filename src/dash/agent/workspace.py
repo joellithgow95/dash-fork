@@ -14,6 +14,7 @@ SESSIONS_ROOT = "/config/workspace/sessions"
 SHARED_ROOT = "/config/shared"
 MIRRORS_ROOT = "/config/mirrors"
 HUBS_ROOT = "/config/hubs"
+REMOTE_HUBS_ROOT = "/config/remote-hubs"
 DEFAULT_PROFILE = "default"
 SETUP_TIMEOUT_SECONDS = 120
 MIRROR_FRESH_MINUTES = 10
@@ -48,6 +49,7 @@ class Roots:
     mirrors: str = MIRRORS_ROOT
     sessions: str = SESSIONS_ROOT
     shared: str = SHARED_ROOT
+    remote_hubs: str = REMOTE_HUBS_ROOT
 
 
 DEFAULT_ROOTS = Roots()
@@ -66,6 +68,7 @@ class Mount(BaseModel):
     path: str
     ref: str = ""
     refresh: bool = False
+    remote_cache: str = ""
     source: str
     summary: str = Field(default="", max_length=SUMMARY_CHARS)
 
@@ -74,6 +77,13 @@ class Mount(BaseModel):
         """Raise ValueError if the path, source or ref could leave the workspace or the repo."""
         if not _segments_ok(self.path):
             raise ValueError(f"mount path {self.path!r} must be a relative path of plain names")
+        if self.remote_cache and (
+            self.kind != "hub"
+            or self.mode != "ro"
+            or not NAME.fullmatch(self.remote_cache)
+            or self.remote_cache in DOTS
+        ):
+            raise ValueError("Only read-only hub mounts can use a remote cache name")
         if self.kind == "git":
             owner_repo = self.source.split("/")
             if len(owner_repo) != 2 or not _segments_ok(self.source):
@@ -124,13 +134,19 @@ def _place(target: str, build: Callable[[str], str], *, freeze: bool, upgrade: b
     )
 
 
-def _place_refresh(target: str, bare: str) -> str:
+def _place_refresh(target: str, bare: str, *, pin: bool = False) -> str:
     """Return shell that atomically swaps a frozen hub clone symlink when `bare` HEAD advances."""
     parent = posixpath.dirname(target)
     base = posixpath.basename(target)
     quoted_target = shlex.quote(target)
     quoted_parent = shlex.quote(parent)
     quoted_prefix = shlex.quote(f".{base}.")
+    clone = f'git clone --quiet --local {bare} "$tmp"'
+    if pin:
+        clone = (
+            f'git clone --quiet --local --no-checkout {bare} "$tmp" && '
+            'GIT_LFS_SKIP_SMUDGE=1 git -C "$tmp" checkout --quiet --detach "$sha"'
+        )
     return (
         f"sha=$(git --git-dir {bare} rev-parse --verify HEAD 2>/dev/null || true); "
         'if [ -n "$sha" ]; then '
@@ -139,7 +155,7 @@ def _place_refresh(target: str, bare: str) -> str:
         f'tmp="$dest.$$"; '
         'if [ ! -e "$dest" ]; then '
         'rm -rf "$tmp"; '
-        f'git clone --quiet --local {bare} "$tmp" && chmod -R a-w "$tmp" && '
+        f'{clone} && chmod -R a-w "$tmp" && '
         '{ mv "$tmp" "$dest" 2>/dev/null || { chmod -R u+w "$tmp"; rm -rf "$tmp"; }; }; '
         "fi; "
         f'ln -sfn "$snap" {quoted_target}; '
@@ -226,6 +242,9 @@ def _hub_seed(mount: Mount, roots: Roots) -> str:
 
 def _hub_steps(mount: Mount, target: str, roots: Roots) -> list[str]:
     """Return the shell steps that create the hub if needed and clone it into `target`."""
+    if mount.remote_cache:
+        mirror = shlex.quote(posixpath.join(roots.remote_hubs, mount.remote_cache))
+        return [f"test -d {mirror}", _place_refresh(target, mirror, pin=True)]
     bare = shlex.quote(f"{roots.hubs}/{mount.source}.git")
     writable = mount.mode == "rw"
     if not writable and mount.refresh:
@@ -343,6 +362,7 @@ def setup_script(
         mirrors=roots.mirrors,
         sessions=sessions_root or roots.sessions,
         shared=shared_root or roots.shared,
+        remote_hubs=roots.remote_hubs,
     )
     root = f"{effective.sessions}/{session}"
     steps = [

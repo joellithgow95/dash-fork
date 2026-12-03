@@ -1,9 +1,13 @@
 """Public `/api/files` HTTP router backed by the read-only files sidecar."""
 
+import re
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.responses import RedirectResponse
 
+from dash.catalog import Catalog
 from dash.files import (
     DEFAULT_FILES_MAX_BYTES,
     MAX_LOG_COMMITS,
@@ -63,6 +67,7 @@ def create_router(
     *,
     files: FilesBackend | None,
     max_bytes: int = DEFAULT_FILES_MAX_BYTES,
+    catalog: Catalog | None = None,
 ) -> APIRouter:
     """Return the `/api/files` router reading hubs through the given backend."""
     router = APIRouter(prefix="/api/files", tags=["files"])
@@ -119,6 +124,25 @@ def create_router(
         except Exception as ex:
             raise map_files_error(ex) from ex
         return preview_file_response(item)
+
+    @router.get("/{hub}/original")
+    async def original(hub: str, path: str, rev: str = "main") -> RedirectResponse:
+        backend = require_files()
+        entry = catalog.hub(hub) if catalog is not None else None
+        if entry is None or entry.upstream is None:
+            raise HTTPException(404, "This hub has no Gitea upstream.")
+        try:
+            clean_path = validate_path(path)
+            commit = await backend.original_commit(hub, clean_path, validate_rev(rev))
+            if not re.fullmatch(r"[a-f0-9]{40}", commit):
+                raise FilesUnavailableError("The files service returned an invalid commit.")
+        except Exception as ex:
+            raise map_files_error(ex) from ex
+        base = str(entry.upstream.web_url).rstrip("/")
+        url = f"{base}/media/commit/{commit}/{quote(clean_path)}"
+        return RedirectResponse(
+            url, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        )
 
     @router.get("/{hub}/log")
     async def log(

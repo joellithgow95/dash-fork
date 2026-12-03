@@ -15,6 +15,7 @@ from dash.agent.workspace import (
 )
 from dash.catalog import HUBS_DIR, REPOS_DIR, RESERVED_HUBS, Catalog, Selection
 from dash.db import WorkspaceMount
+from dash.files import FilesError
 
 
 class Runner(Protocol):
@@ -31,6 +32,12 @@ class Selections(Protocol):
     ) -> None: ...
 
 
+class HubSync(Protocol):
+    """Refresh a read-only hub before mounting it."""
+
+    async def refresh_hub(self, hub: str) -> None: ...
+
+
 class Workspaces:
     """Resolves what a conversation has loaded and loads and publishes hubs for it."""
 
@@ -40,11 +47,13 @@ class Workspaces:
         store: Selections,
         sandbox: Runner,
         profiles: Mapping[str, Profile],
+        hub_sync: HubSync | None = None,
     ) -> None:
         self.catalog = catalog
         self.store = store
         self.sandbox = sandbox
         self.profiles = profiles
+        self.hub_sync = hub_sync
 
     async def selections(self, conversation_id: uuid.UUID) -> list[Selection]:
         """Return what the conversation has loaded."""
@@ -77,6 +86,15 @@ class Workspaces:
         hub = self.catalog.hub(name)
         if hub is None:
             return f"No hub named {name!r}. Hubs: {', '.join(h.name for h in self.catalog.hubs)}."
+        if hub.upstream is not None:
+            if writable:
+                return f"Hub {name!r} uses a read-only upstream."
+            if self.hub_sync is None:
+                return f"Could not load {name!r}: the files service is not configured."
+            try:
+                await self.hub_sync.refresh_hub(name)
+            except FilesError as ex:
+                return f"Could not load {name!r}: {ex}"
         mode: Mode = "rw" if writable else "ro"
         result = await self.load(conversation_id, Selection(kind="hub", mode=mode, name=name))
         if result.exit_code != 0:
@@ -100,8 +118,11 @@ class Workspaces:
 
     async def publish_hub(self, conversation_id: uuid.UUID, name: str, summary: str) -> str:
         """Merge the hub's changes into its `main` and return what happened."""
-        if self.catalog.hub(name) is None:
+        hub = self.catalog.hub(name)
+        if hub is None:
             return f"No hub named {name!r}."
+        if hub.upstream is not None:
+            return f"Hub {name!r} uses a read-only upstream."
         loaded = [s for s in await self.selections(conversation_id) if s.kind == "hub"]
         if not any(s.name == name and s.mode == "rw" for s in loaded):
             return f"Hub {name!r} is not loaded writable. Call mount_hub with writable=true first."

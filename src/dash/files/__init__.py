@@ -220,6 +220,7 @@ class HubInfo(BaseModel):
 
     builtin: bool
     name: str
+    remote: bool = False
     summary: str = ""
 
 
@@ -227,6 +228,7 @@ class TreeEntry(BaseModel):
     """One file, directory or symlink in a hub's git tree."""
 
     content_type: str | None = None
+    lfs: bool = False
     path: str
     size: int = 0
     type: Literal["file", "dir", "symlink"]

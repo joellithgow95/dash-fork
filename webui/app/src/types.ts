@@ -113,12 +113,14 @@ export interface ArtifactDetail extends ArtifactSummary {
 }
 
 export interface HubInfo {
+  remote?: boolean;
   builtin: boolean;
   name: string;
   summary: string;
 }
 
 export interface FileTreeEntry {
+  lfs?: boolean;
   content_type: string | null;
   path: string;
   size: number;

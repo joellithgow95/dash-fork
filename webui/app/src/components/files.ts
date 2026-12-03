@@ -165,11 +165,21 @@ export class FilesBrowser extends LitElement {
     return `/api/files/${encodeURIComponent(hub)}/preview?${qs.toString()}`;
   }
 
+  private downloadLink(path: string, buttonClass: string) {
+    const remote = this.hubs.some((hub) => hub.name === this.activeHub && hub.remote);
+    if (remote) {
+      const qs = new URLSearchParams({ path, rev: this.rev });
+      const url = `/api/files/${encodeURIComponent(this.activeHub)}/original?${qs}`;
+      return html`<a class=${buttonClass} href=${url} target="_blank" rel="noopener noreferrer">${icon("external", 14)}Open original</a>`;
+    }
+    return html`<a class=${buttonClass} href=${this.rawUrl(this.activeHub, path, this.rev)} download>${icon("download", 14)}Download</a>`;
+  }
+
   private async loadFile(hub: string, entry: FileTreeEntry, rev: string): Promise<void> {
     const kind = classifyFile(entry.path, entry.content_type);
     this.fileError = "";
     this.fileText = "";
-    if (!isTextMedia(kind)) {
+    if (entry.lfs || !isTextMedia(kind)) {
       this.fileLoading = false;
       return;
     }
@@ -234,6 +244,13 @@ export class FilesBrowser extends LitElement {
     const kind = classifyFile(entry.path, entry.content_type);
     const raw = this.rawUrl(this.activeHub, entry.path, this.rev);
     if (this.mode === "history") return this.renderHistory(entry, kind);
+    if (entry.lfs) {
+      return html`<div class="file-card">
+        <div class="mono">${entryName(entry.path)}</div>
+        <div class="fine">${formatBytes(entry.size)}</div>
+        ${this.downloadLink(entry.path, "btn primary sm")}
+      </div>`;
+    }
     if (this.mode === "source" && isTextMedia(kind)) return this.renderLines(this.fileText);
     if (kind === "image") {
       return html`<div class="media-wrap"><img src=${raw} alt=${entryName(entry.path)} /></div>`;
@@ -254,7 +271,7 @@ export class FilesBrowser extends LitElement {
         <div class="file-card">
           <div class="mono">${entry.path}</div>
           <div class="fine">${entry.content_type ?? "application/octet-stream"} · ${formatBytes(entry.size)}</div>
-          <a class="btn primary sm" href=${raw} download>${icon("download", 14)}Download file</a>
+          ${this.downloadLink(entry.path, "btn primary sm")}
         </div>
       `;
     }
@@ -380,7 +397,6 @@ export class FilesBrowser extends LitElement {
     const activeInfo = this.hubs.find((hub) => hub.name === this.activeHub);
     const selected = this.selectedFile;
     const selectedKind = selected ? classifyFile(selected.path, selected.content_type) : null;
-    const raw = selected ? this.rawUrl(this.activeHub, selected.path, this.rev) : "";
     return html`
       <div class="head">
         <div>
@@ -500,7 +516,7 @@ export class FilesBrowser extends LitElement {
                             >
                               Preview
                             </button>
-                            ${selectedKind && isTextMedia(selectedKind)
+                            ${selectedKind && !selected.lfs && isTextMedia(selectedKind)
                               ? html`<button
                                   type="button"
                                   role="tab"
@@ -520,7 +536,7 @@ export class FilesBrowser extends LitElement {
                             </button>
                           </div>
                           <div class="spacer"></div>
-                          <a class="btn sm" href=${raw} download>${icon("download", 14)}Download</a>
+                          ${this.downloadLink(selected.path, "btn sm")}
                         </div>
                       </div>
                       <div class="vbody">${this.renderFileBody(selected)}</div>

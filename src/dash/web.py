@@ -556,7 +556,7 @@ def create_production_app() -> FastAPI:
                 catalog=catalog,
             ),
             create_inbox_router(store=InboxStore(store.sessions), queue=queue),
-            create_files_router(files=files, max_bytes=settings.files_max_bytes),
+            create_files_router(files=files, max_bytes=settings.files_max_bytes, catalog=catalog),
             create_artifacts_router(store=ArtifactStore(store.sessions), files=files, queue=queue),
         ],
         lifespan=lifespan,

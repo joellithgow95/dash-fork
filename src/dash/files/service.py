@@ -4,6 +4,7 @@ import asyncio
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -20,6 +21,7 @@ from dash.files import (
     WIKI_HUB,
     FileBadRequestError,
     FileNotFoundError_,
+    FilesUnavailableError,
     FileTooLargeError,
     FileUnsupportedTypeError,
     HubInfo,
@@ -33,12 +35,23 @@ from dash.files import (
     validate_path,
     validate_rev,
 )
+from dash.files.mirrors import HubMirrors
 
 WIKI_PAGE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 WIKI_HEADING = re.compile(r"^# (.+)$", re.MULTILINE)
 GIT_TIMEOUT_SECONDS = 30.0
 CONVERSATION_TRAILER = "Dash-Conversation:"
 MESSAGE_TRAILER = "Dash-Message:"
+LFS_POINTER = re.compile(
+    rb"version https://git-lfs\.github\.com/spec/v1\n(?:ext-[^\n]+\n)*"
+    rb"oid sha256:[a-f0-9]{64}\nsize ([0-9]{1,19})\n?"
+)
+
+
+def _lfs_size(content: bytes) -> int | None:
+    """Read the payload size from a Git LFS pointer."""
+    match = LFS_POINTER.fullmatch(content)
+    return int(match[1]) if match else None
 
 
 def allowed_hubs(catalog: Catalog) -> dict[str, HubInfo]:
@@ -48,7 +61,9 @@ def allowed_hubs(catalog: Catalog) -> dict[str, HubInfo]:
         for name in BUILTIN_HUBS
     }
     extras = {
-        hub.name: HubInfo(builtin=False, name=hub.name, summary=hub.summary)
+        hub.name: HubInfo(
+            builtin=False, name=hub.name, summary=hub.summary, remote=hub.upstream is not None
+        )
         for hub in sorted(catalog.hubs, key=lambda h: h.name)
     }
     return {**builtins, **extras}
@@ -96,13 +111,17 @@ class GitReader:
         hubs: Mapping[str, HubInfo],
         *,
         max_bytes: int = DEFAULT_FILES_MAX_BYTES,
+        mirrors: HubMirrors | None = None,
     ) -> None:
         self.root = root
         self.hubs = dict(hubs)
         self.max_bytes = max_bytes
+        self.mirrors = mirrors
 
-    def _bare_path(self, hub: str) -> Path:
+    async def _bare_path(self, hub: str) -> Path:
         validate_hub(hub, self.hubs)
+        if self.mirrors is not None and hub in self.mirrors.upstreams:
+            return await self.mirrors.refresh(hub)
         bare = self.root / f"{hub}.git"
         if not bare.is_dir():
             raise FileNotFoundError_(f"Hub {hub!r} has no repository yet.")
@@ -144,17 +163,37 @@ class GitReader:
         """Return every allowed hub, built-ins first."""
         return list(self.hubs.values())
 
+    async def _set_lfs_sizes(self, bare: Path, blobs: dict[str, list[TreeEntry]]) -> None:
+        """Set sizes on pointer entries using one bounded Git read."""
+        if not blobs:
+            return
+        _, output, _ = await self._git(
+            bare, "cat-file", "--batch", stdin="".join(f"{sha}\n" for sha in blobs).encode()
+        )
+        stream = BytesIO(output)
+        for entries in blobs.values():
+            header = stream.readline().split()
+            if len(header) != 3:
+                continue
+            size = _lfs_size(stream.read(int(header[2])))
+            stream.read(1)
+            if size is not None:
+                for entry in entries:
+                    entry.lfs = True
+                    entry.size = size
+
     async def tree(self, hub: str, path: str = "", rev: str = "main") -> TreeResponse:
         """List files, directories and symlinks in a hub at the given path and revision."""
         clean_path = validate_path(path, allow_empty=True)
         clean_rev = validate_rev(rev)
-        bare = self._bare_path(hub)
+        bare = await self._bare_path(hub)
         spec = f"{clean_rev}:{clean_path}" if clean_path else clean_rev
         code, obj_type, _ = await self._git(bare, "cat-file", "-t", spec, check=False)
         if code != 0 or obj_type.strip() not in (b"tree", b"commit"):
             raise FileNotFoundError_(f"No directory at {clean_path or '/'} on {clean_rev}.")
         _, out, _ = await self._git(bare, "ls-tree", "-l", "-z", spec)
         entries: list[TreeEntry] = []
+        candidates: dict[str, list[TreeEntry]] = {}
         truncated = False
         prefix = f"{clean_path}/" if clean_path else ""
         for record in (r for r in out.split(b"\x00") if r):
@@ -165,7 +204,7 @@ class GitReader:
             parts = meta_bytes.decode("utf-8", errors="replace").split()
             if len(parts) < 4:
                 continue
-            mode, _kind, _sha, size_str = parts[0], parts[1], parts[2], parts[3]
+            mode, kind, sha, size_str = parts[0], parts[1], parts[2], parts[3]
             name = name_bytes.decode("utf-8", errors="replace")
             full_path = f"{prefix}{name}"
             if mode == "040000":
@@ -175,20 +214,19 @@ class GitReader:
             else:
                 size = int(size_str) if size_str.isdigit() else 0
                 info = media_info(full_path)
-                entries.append(
-                    TreeEntry(
-                        path=full_path, type="file", size=size, content_type=info.content_type
-                    )
+                entry = TreeEntry(
+                    path=full_path, type="file", size=size, content_type=info.content_type
                 )
+                entries.append(entry)
+                if self.hubs[hub].remote and kind == "blob" and 120 <= size <= 1024:
+                    candidates.setdefault(sha, []).append(entry)
+        await self._set_lfs_sizes(bare, candidates)
         return TreeResponse(
             entries=entries, hub=hub, path=clean_path, rev=clean_rev, truncated=truncated
         )
 
-    async def raw(self, hub: str, path: str, rev: str = "main") -> RawFile:
-        """Read a regular file's raw bytes from a hub at the given revision."""
-        clean_path = validate_path(path)
-        clean_rev = validate_rev(rev)
-        bare = self._bare_path(hub)
+    async def _file_blob(self, bare: Path, clean_path: str, clean_rev: str) -> str:
+        """Resolve a regular file to its blob ID."""
         code, listing, _ = await self._git(
             bare, "ls-tree", "-z", clean_rev, "--", clean_path, check=False
         )
@@ -201,19 +239,45 @@ class GitReader:
         parts = meta_bytes.decode("utf-8", errors="replace").split()
         if len(parts) < 3 or parts[0] == "120000" or parts[1] != "blob":
             raise FileNotFoundError_(f"Path {clean_path} is not a regular file.")
-        sha = parts[2]
+        return parts[2]
+
+    async def raw(self, hub: str, path: str, rev: str = "main") -> RawFile:
+        """Read a regular file's raw bytes from a hub at the given revision."""
+        clean_path = validate_path(path)
+        clean_rev = validate_rev(rev)
+        bare = await self._bare_path(hub)
+        sha = await self._file_blob(bare, clean_path, clean_rev)
         _, size_bytes, _ = await self._git(bare, "cat-file", "-s", sha)
         size = int(size_bytes.strip())
         if size > self.max_bytes:
             raise FileTooLargeError(f"File exceeds {self.max_bytes} bytes ({size} bytes).")
         _, content, _ = await self._git(bare, "cat-file", "blob", sha)
+        if self.hubs[hub].remote and _lfs_size(content) is not None:
+            raise FileUnsupportedTypeError("Use Open original to download this Git LFS file.")
         info = media_info(clean_path)
         return RawFile(content=content, content_type=info.content_type, path=clean_path, size=size)
+
+    async def original_commit(self, hub: str, path: str, rev: str) -> str:
+        """Resolve the commit that owns this regular upstream file."""
+        clean_path = validate_path(path)
+        clean_rev = validate_rev(rev)
+        validate_hub(hub, self.hubs)
+        if self.mirrors is None or hub not in self.mirrors.upstreams:
+            raise FileNotFoundError_(f"Hub {hub!r} has no Gitea upstream.")
+        bare = await self._bare_path(hub)
+        _, commit, _ = await self._git(bare, "rev-parse", "--verify", f"{clean_rev}^{{commit}}")
+        sha = commit.decode("ascii").strip()
+        await self._file_blob(bare, clean_path, sha)
+        return sha
+
+    async def refresh_hub(self, hub: str) -> None:
+        """Prepare the read-only cache before a workspace mount."""
+        await self._bare_path(hub)
 
     async def log(self, hub: str, path: str, *, limit: int = MAX_LOG_COMMITS) -> list[LogEntry]:
         """Return commits touching `path` on `main`, newest first, anchored to total count."""
         clean_path = validate_path(path)
-        bare = self._bare_path(hub)
+        bare = await self._bare_path(hub)
         capped = max(1, min(limit, MAX_LOG_COMMITS))
         code, count_out, _ = await self._git(
             bare, "rev-list", "--count", "main", "--", clean_path, check=False
@@ -266,7 +330,7 @@ class GitReader:
             raise FileUnsupportedTypeError(f"Diff is only supported for text files: {clean_path}.")
         clean_from = validate_rev(from_rev)
         clean_to = validate_rev(to_rev)
-        bare = self._bare_path(hub)
+        bare = await self._bare_path(hub)
         for rev in (clean_from, clean_to):
             code, _, _ = await self._git(
                 bare, "rev-parse", "--verify", f"{rev}^{{commit}}", check=False
@@ -356,6 +420,8 @@ def _http_error(ex: Exception) -> HTTPException:
         return HTTPException(413, str(ex))
     if isinstance(ex, FileUnsupportedTypeError):
         return HTTPException(415, str(ex))
+    if isinstance(ex, FilesUnavailableError):
+        return HTTPException(503, str(ex))
     return HTTPException(500, str(ex))
 
 
@@ -410,6 +476,21 @@ def create_files_service_app(reader: GitReader) -> FastAPI:
             raise _http_error(ex) from ex
         return {"diff": diff, "from": from_rev, "path": path, "to": to_rev}
 
+    @app.get("/hubs/{hub}/original")
+    async def get_original(hub: str, path: str, rev: str = "main") -> dict[str, str]:
+        try:
+            return {"commit": await reader.original_commit(hub, path, rev)}
+        except Exception as ex:
+            raise _http_error(ex) from ex
+
+    @app.post("/hubs/{hub}/refresh", status_code=204)
+    async def refresh_hub(hub: str) -> Response:
+        try:
+            await reader.refresh_hub(hub)
+            return Response(status_code=204)
+        except Exception as ex:
+            raise _http_error(ex) from ex
+
     @app.get("/hubs/wiki/wiki-summary")
     async def get_wiki_summary() -> list[WikiSummaryEntry]:
         try:
@@ -424,12 +505,22 @@ def create_files_production_app() -> FastAPI:
     """Build the `dash files` FastAPI app from environment variables."""
     import os
 
+    from dash.agent.workspace import REMOTE_HUBS_ROOT
     from dash.files import DEFAULT_FILES_ROOT
 
     root = Path(os.environ.get("FILES_ROOT", DEFAULT_FILES_ROOT))
     max_bytes = int(os.environ.get("FILES_MAX_BYTES", str(DEFAULT_FILES_MAX_BYTES)))
     catalog = Catalog.parse(os.environ.get("WORKSPACE_CATALOG", ""))
-    return create_files_service_app(GitReader(root, allowed_hubs(catalog), max_bytes=max_bytes))
+    upstreams = {hub.name: hub.upstream for hub in catalog.hubs if hub.upstream is not None}
+    mirrors = HubMirrors(
+        Path(os.environ.get("REMOTE_HUBS_ROOT", REMOTE_HUBS_ROOT)),
+        upstreams,
+        username=os.environ.get("GITEA_READ_USERNAME", ""),
+        token=os.environ.get("GITEA_READ_TOKEN", ""),
+    )
+    return create_files_service_app(
+        GitReader(root, allowed_hubs(catalog), max_bytes=max_bytes, mirrors=mirrors)
+    )
 
 
 __all__ = [

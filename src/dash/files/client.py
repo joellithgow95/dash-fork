@@ -36,6 +36,8 @@ class FilesBackend(Protocol):
 
     async def wiki_summary(self) -> list[WikiSummaryEntry]: ...
 
+    async def original_commit(self, hub: str, path: str, rev: str) -> str: ...
+
 
 def _raise_status(response: httpx.Response) -> None:
     """Translate an error response from `dash files` into a typed FilesError."""
@@ -108,6 +110,19 @@ class FilesClient:
             path=path,
             size=len(response.content),
         )
+
+    async def original_commit(self, hub: str, path: str, rev: str) -> str:
+        """Resolve the commit that owns this regular upstream file."""
+        response = await self._get(f"/hubs/{hub}/original", {"path": path, "rev": rev})
+        return str(response.json()["commit"])
+
+    async def refresh_hub(self, hub: str) -> None:
+        """Populate the hub's cached Git repository before a workspace mount."""
+        try:
+            response = await self._client.post(f"/hubs/{hub}/refresh")
+        except httpx.HTTPError as ex:
+            raise FilesUnavailableError("Files service unreachable.") from ex
+        _raise_status(response)
 
     async def log(self, hub: str, path: str, *, limit: int = MAX_LOG_COMMITS) -> list[LogEntry]:
         """Return commit history for the given path, newest first."""

@@ -99,6 +99,9 @@ sandbox:
   files:
     port: 8001
     maxBytes: 10000000
+    remoteHubs:
+      enabled: false
+      credentialsSecret: ""
     resources:
       requests: { cpu: 20m, memory: 64Mi }
       limits: { cpu: 500m, memory: 256Mi }

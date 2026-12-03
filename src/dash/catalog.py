@@ -1,9 +1,10 @@
 """The catalog of hubs and repositories a conversation can load, and what loading one means."""
 
 from collections.abc import Iterable
+from hashlib import sha256
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
 
 from dash.agent.workspace import SUMMARY_CHARS, Mode, Mount
 
@@ -22,21 +23,50 @@ CATALOG_HINT = (
 )
 
 
+class HubUpstream(BaseModel):
+    """Operator-configured Git and browser endpoints for a Gitea repository."""
+
+    git_url: AnyHttpUrl
+    web_url: AnyHttpUrl
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        """Keep credentials and ambiguous paths out of repository URLs."""
+        for url in (self.git_url, self.web_url):
+            if url.username or url.password or url.query is not None or url.fragment is not None:
+                raise ValueError(
+                    "Hub upstream URLs cannot contain credentials, a query or a fragment"
+                )
+        git_path = (self.git_url.path or "").rstrip("/")
+        web_path = (self.web_url.path or "").rstrip("/")
+        if not git_path.endswith(".git") or git_path.removesuffix(".git") != web_path:
+            raise ValueError("Hub upstream URLs must point to the same Gitea repository")
+        if len(web_path.strip("/").split("/")) < 2:
+            raise ValueError("Hub upstream URLs must identify a repository owner and name")
+        return self
+
+    def cache_name(self, hub: str) -> str:
+        """Name a mirror without sharing it with another configured upstream."""
+        return f"{hub}-{sha256(str(self.git_url).encode()).hexdigest()[:16]}.git"
+
+
 class Hub(BaseModel):
     """A hub a conversation can load, and the repositories that go with it."""
 
     name: str
     repos: list[str] = []
     summary: str = Field(default="", max_length=SUMMARY_CHARS)
+    upstream: HubUpstream | None = None
 
     def mount(self, mode: Mode) -> Mount:
         """Return the mount that puts this hub in a workspace."""
         return Mount(
             kind="hub",
-            mode=mode,
+            mode="ro" if self.upstream is not None else mode,
             path=f"{HUBS_DIR}/{self.name}",
             source=self.name,
             summary=self.summary,
+            remote_cache=self.upstream.cache_name(self.name) if self.upstream else "",
         )
 
 
